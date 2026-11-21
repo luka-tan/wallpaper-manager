@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -17,16 +18,16 @@ from PySide6.QtWidgets import (
     QInputDialog,
 )
 
+from .database import LibraryDatabase
 from .matugen import generate_theme
 
 from .wallpaper import (
     get_wallpapers,
-    get_collections,
-    create_collection,
-    import_wallpapers,
     generate_thumbnail,
     apply_wallpaper,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class WallpaperCard(QFrame):
@@ -68,7 +69,20 @@ class WallpaperCard(QFrame):
         layout.addWidget(self.name)
 
     def load_thumbnail(self):
-        pixmap = QPixmap(str(generate_thumbnail(self.wallpaper)))
+        # A missing, corrupt or unreadable image must only affect its own
+        # card. Pillow raises many exception types, so catch broadly here.
+        try:
+            thumbnail_path = generate_thumbnail(self.wallpaper)
+        except Exception as error:
+            logger.warning(
+                "Could not create a thumbnail for %s: %s",
+                self.wallpaper,
+                error,
+            )
+            self.thumbnail.setText("Preview unavailable")
+            return
+
+        pixmap = QPixmap(str(thumbnail_path))
 
         if pixmap.isNull():
             self.thumbnail.setText("Preview unavailable")
@@ -104,12 +118,13 @@ class WallpaperCard(QFrame):
 
 class WallpaperWindow(QWidget):
 
-    def __init__(self):
+    def __init__(self, db: LibraryDatabase):
         super().__init__()
 
+        self.db = db
         self.selected_wallpaper = None
         self.cards = []
-        self.current_collection = None
+        self.current_collection_id = None
         self.collection_buttons = []
 
         self.setWindowTitle("Wallpaper Manager")
@@ -349,19 +364,19 @@ class WallpaperWindow(QWidget):
 
         self.collection_buttons.clear()
 
-        for collection in get_collections():
-            button = QPushButton(f"◈   {collection}")
+        for collection in self.db.list_collections():
+            button = QPushButton(f"◈   {collection.name}")
             button.setObjectName("NavigationButton")
 
             button.clicked.connect(
-                lambda checked=False, name=collection:
-                    self.select_collection(name)
+                lambda checked=False, collection_id=collection.id:
+                    self.select_collection(collection_id)
             )
 
             self.collection_layout.addWidget(button)
             self.collection_buttons.append(button)
-    def select_collection(self, collection: str | None):
-        self.current_collection = collection
+    def select_collection(self, collection_id: int | None):
+        self.current_collection_id = collection_id
         self.selected_wallpaper = None
 
         self.preview_image.clear()
@@ -386,7 +401,7 @@ class WallpaperWindow(QWidget):
             return
 
         try:
-            create_collection(name)
+            collection = self.db.create_collection(name)
         except Exception as error:
             QMessageBox.warning(
                 self,
@@ -396,7 +411,7 @@ class WallpaperWindow(QWidget):
             return
 
         self.refresh_collections()
-        self.select_collection(name.strip())
+        self.select_collection(collection.id)
     # --------------------------------------------------
     # Gallery
     # --------------------------------------------------
@@ -513,12 +528,19 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def load_wallpapers(self):
-        wallpapers = get_wallpapers()
+        wallpapers = get_wallpapers(self.db, self.current_collection_id)
+
+        # Dispose of the previous cards. deleteLater() lets Qt destroy each
+        # widget safely once control returns to the event loop.
+        for card in self.cards:
+            self.grid.removeWidget(card)
+            card.hide()
+            card.deleteLater()
 
         self.cards.clear()
 
         for wallpaper in wallpapers:
-            card = WallpaperCard(wallpaper)
+            card = WallpaperCard(wallpaper.path)
             card.setProperty("matches_search", True)
             card.clicked.connect(self.select_wallpaper)
 
@@ -589,10 +611,24 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def select_wallpaper(self, wallpaper: Path):
-        self.selected_wallpaper = wallpaper
-
         for card in self.cards:
             card.set_selected(card.wallpaper == wallpaper)
+
+        # The file may have been removed since the gallery was loaded.
+        try:
+            size_mb = wallpaper.stat().st_size / (1024 * 1024)
+        except OSError:
+            self.selected_wallpaper = None
+            self.preview_image.clear()
+            self.preview_image.setText("File not found")
+            self.preview_name.setText(wallpaper.name)
+            self.resolution_label.setText("Resolution —")
+            self.format_label.setText("Format —")
+            self.size_label.setText("File size —")
+            self.apply_button.setEnabled(False)
+            return
+
+        self.selected_wallpaper = wallpaper
 
         image = QPixmap(str(wallpaper))
 
@@ -609,14 +645,16 @@ class WallpaperWindow(QWidget):
             self.resolution_label.setText(
                 f"Resolution  {image.width()} × {image.height()}"
             )
+        else:
+            self.preview_image.clear()
+            self.preview_image.setText("Preview unavailable")
+            self.resolution_label.setText("Resolution —")
 
         self.preview_name.setText(wallpaper.name)
 
         self.format_label.setText(
             f"Format  {wallpaper.suffix.upper().replace('.', '')}"
         )
-
-        size_mb = wallpaper.stat().st_size / (1024 * 1024)
 
         self.size_label.setText(
             f"File size  {size_mb:.2f} MB"

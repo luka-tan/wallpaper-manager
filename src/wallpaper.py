@@ -13,125 +13,118 @@ from .config import (
     THUMBNAIL_DIR,
     THUMBNAIL_SIZE,
 )
+from .database import (
+    LibraryDatabase,
+    NotFoundError,
+    Wallpaper,
+    WallpaperType,
+    normalize_path,
+)
 
 
-def get_collections() -> list[str]:
-    """Return all available wallpaper collections."""
+class UnsupportedFileError(ValueError):
+    """A file that cannot be registered as a wallpaper."""
 
-    WALLPAPER_DIR.mkdir(parents=True, exist_ok=True)
 
-    collections = [
-        path.name
-        for path in WALLPAPER_DIR.iterdir()
-        if path.is_dir() and not path.name.startswith(".")
+def classify_file(path: Path) -> WallpaperType:
+    """Return the wallpaper type of ``path`` or raise UnsupportedFileError."""
+
+    suffix = path.suffix.lower()
+
+    if not suffix:
+        raise UnsupportedFileError("no file extension")
+
+    if suffix not in SUPPORTED_FORMATS:
+        raise UnsupportedFileError(f"unsupported format ({suffix})")
+
+    try:
+        with Image.open(path) as image:
+            image.verify()
+    except Exception as error:  # Pillow raises many types for bad files.
+        raise UnsupportedFileError(
+            f"not a readable image ({type(error).__name__})"
+        ) from error
+
+    return "image"
+
+
+def get_wallpapers(
+    db: LibraryDatabase,
+    collection_id: int | None = None,
+) -> list[Wallpaper]:
+    """Return the library's wallpapers, or those of one collection.
+
+    Records whose files have disappeared are kept in the database but left
+    out here, so the gallery never tries to display a missing file.
+    """
+
+    return [
+        wallpaper
+        for wallpaper in db.list_wallpapers(collection_id)
+        if wallpaper.exists
     ]
 
-    return sorted(collections, key=str.lower)
 
+def _unique_destination(directory: Path, filename: str) -> Path:
+    """Return a path in ``directory`` that does not exist yet."""
 
-def create_collection(name: str) -> Path:
-    """Create a new wallpaper collection."""
+    destination = directory / filename
+    stem, suffix = destination.stem, destination.suffix
+    counter = 1
 
-    name = name.strip()
+    while destination.exists():
+        destination = directory / f"{stem}_{counter}{suffix}"
+        counter += 1
 
-    if not name:
-        raise ValueError("Collection name cannot be empty.")
-
-    if name in {".", ".."} or "/" in name or "\\" in name:
-        raise ValueError("Invalid collection name.")
-
-    WALLPAPER_DIR.mkdir(parents=True, exist_ok=True)
-
-    collection_path = WALLPAPER_DIR / name
-
-    if collection_path.exists():
-        raise FileExistsError(f"Collection '{name}' already exists.")
-
-    collection_path.mkdir()
-
-    return collection_path
-
-
-def get_wallpapers(collection: str | None = None) -> list[Path]:
-    """Return wallpapers from the library or a specific collection."""
-
-    if not WALLPAPER_DIR.exists():
-        return []
-
-    if collection is None:
-        search_dir = WALLPAPER_DIR
-        recursive = True
-    else:
-        search_dir = WALLPAPER_DIR / collection
-        recursive = False
-
-        if not search_dir.is_dir():
-            return []
-
-    iterator = search_dir.rglob("*") if recursive else search_dir.iterdir()
-
-    wallpapers = [
-        path
-        for path in iterator
-        if path.is_file()
-        and path.suffix.lower() in SUPPORTED_FORMATS
-    ]
-
-    return sorted(wallpapers, key=lambda path: path.name.lower())
+    return destination
 
 
 def import_wallpapers(
+    db: LibraryDatabase,
     files: list[Path],
-    collection: str | None = None,
-) -> list[Path]:
-    """Copy wallpapers into the selected collection."""
+    collection_id: int | None = None,
+    library_dir: Path = WALLPAPER_DIR,
+) -> list[Wallpaper]:
+    """Import image files into the library.
 
-    if collection is None:
-        destination_dir = WALLPAPER_DIR
-    else:
-        destination_dir = WALLPAPER_DIR / collection
+    Files outside ``library_dir`` are copied into it (never overwriting an
+    existing file); files already inside it are registered in place. Each
+    imported wallpaper is added to ``collection_id`` when one is given.
+    Unsupported or unreadable files are skipped.
+    """
 
-        if not destination_dir.is_dir():
-            raise FileNotFoundError(
-                f"Collection '{collection}' does not exist."
-            )
+    if collection_id is not None and db.get_collection(collection_id) is None:
+        raise NotFoundError(f"Collection {collection_id} does not exist.")
 
-    destination_dir.mkdir(parents=True, exist_ok=True)
+    library_dir = normalize_path(library_dir)
+    library_dir.mkdir(parents=True, exist_ok=True)
 
     imported = []
 
     for source in files:
-        source = Path(source).expanduser().resolve()
+        source = normalize_path(source)
 
         if not source.is_file():
             continue
 
-        if source.suffix.lower() not in SUPPORTED_FORMATS:
-            continue
-
         try:
-            with Image.open(source) as image:
-                image.verify()
-        except Exception:
+            wallpaper_type = classify_file(source)
+        except UnsupportedFileError:
             continue
 
-        destination = destination_dir / source.name
+        if source.is_relative_to(library_dir):
+            destination = source
+        else:
+            destination = _unique_destination(library_dir, source.name)
+            shutil.copy2(source, destination)
 
-        if destination.exists():
-            if destination.resolve() == source:
-                imported.append(destination)
-                continue
+        with db.transaction():
+            wallpaper, _ = db.add_wallpaper(destination, wallpaper_type)
 
-            counter = 1
+            if collection_id is not None:
+                db.add_to_collection(wallpaper.id, collection_id)
 
-            while destination.exists():
-                destination = destination_dir / (
-                    f"{source.stem}_{counter}{source.suffix}"
-                )
-                counter += 1
-
-        shutil.copy2(source, destination)
-        imported.append(destination)
+        imported.append(wallpaper)
 
     return imported
 
