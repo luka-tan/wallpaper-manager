@@ -765,6 +765,7 @@ def test_card_menu_in_library_view(window: WallpaperWindow) -> None:
 
     assert action_texts(menu) == [
         "Apply wallpaper",
+        "Add to favorites",
         "Add to collection",
         "Collections…",
         "Delete from library…",
@@ -779,6 +780,7 @@ def test_card_menu_in_collection_view(window: WallpaperWindow, populated) -> Non
 
     assert action_texts(menu) == [
         "Apply wallpaper",
+        "Add to favorites",
         "Add to collection",
         "Collections…",
         "Move to",
@@ -1229,3 +1231,251 @@ def test_preview_follows_collection_rename_and_delete(
 
     trigger(window.build_collection_menu(space.id), "Delete collection…")
     assert window.collections_label.text() == "Collections  —"
+
+
+# --------------------------------------------------
+# Favorites (Phase 3)
+# --------------------------------------------------
+
+
+def favorite(db: LibraryDatabase, window: WallpaperWindow, filename: str) -> Wallpaper:
+    """Mark a wallpaper as favorite directly in the database."""
+
+    return db.set_favorite(card_named(window, filename).wallpaper.id, True)
+
+
+def badge_shown(card: WallpaperCard) -> bool:
+    return not card.favorite_badge.isHidden()
+
+
+def test_favorites_entry_fits_and_is_in_library_section(window: WallpaperWindow, qapp) -> None:
+    from PySide6.QtWidgets import QStyle, QStyleOptionButton
+
+    window.resize(1150, 720)
+    window.show()
+    qapp.processEvents()
+    button = window.favorites_button
+    option = QStyleOptionButton()
+    button.initStyleOption(option)
+    available = button.style().subElementRect(
+        QStyle.SubElement.SE_PushButtonContents, option, button
+    ).width()
+
+    assert button.text() == "★  Favorites"
+    assert button.fontMetrics().horizontalAdvance(button.text()) <= available
+    window.close()
+
+
+def test_favorites_view_filters_gallery(window: WallpaperWindow, populated) -> None:
+    db, _, _ = populated
+    favorite(db, window, "b.png")
+    favorite(db, window, "d.png")
+
+    window.favorites_button.click()
+
+    assert card_names(window) == ["b.png", "d.png"]
+    assert window.page_title.text() == "Favorites"
+    assert window.count_label.text() == "2 wallpapers in your favorites"
+    assert is_active(window.favorites_button)
+    assert not is_active(window.all_button)
+
+
+def test_empty_favorites_view(window: WallpaperWindow) -> None:
+    window.select_favorites()
+
+    assert card_names(window) == []
+    assert window.count_label.text() == "0 wallpapers in your favorites"
+
+
+def test_leaving_favorites_view(window: WallpaperWindow, populated) -> None:
+    db, space, _ = populated
+    favorite(db, window, "c.png")
+    window.select_favorites()
+
+    window.collection_buttons[space.id].click()
+    assert not window.favorites_only
+    assert card_names(window) == ["a.png", "b.png"]
+    assert not is_active(window.favorites_button)
+
+    window.all_button.click()
+    assert card_names(window) == ["a.png", "b.png", "c.png", "d.png"]
+    assert is_active(window.all_button)
+
+
+def test_badge_reflects_favorite_state(
+    qapp: QApplication,
+    populated,
+) -> None:
+    db, _, _ = populated
+    b = next(w for w in db.list_wallpapers() if w.filename == "b.png")
+    db.set_favorite(b.id, True)
+
+    window = WallpaperWindow(db)
+
+    assert badge_shown(card_named(window, "b.png"))
+    assert not badge_shown(card_named(window, "a.png"))
+    window.deleteLater()
+
+
+def test_add_to_favorites_from_menu(window: WallpaperWindow, populated) -> None:
+    db, _, _ = populated
+    a_card = card_named(window, "a.png")
+    window.select_wallpaper(a_card.wallpaper)
+
+    trigger(window.build_card_menu(a_card.wallpaper), "Add to favorites")
+
+    assert db.get_wallpaper(a_card.wallpaper.id).is_favorite
+    assert badge_shown(a_card)
+    assert a_card.wallpaper.is_favorite  # the card's record was refreshed
+    assert window.favorite_button.text() == "★  Favorite"
+    assert window.count_label.text() == "Added to favorites"
+    assert len(window.cards) == 4
+
+
+def test_menu_offers_removal_for_favorites(window: WallpaperWindow, populated) -> None:
+    db, _, _ = populated
+    updated = favorite(db, window, "a.png")
+
+    menu = window.build_card_menu(updated)
+
+    assert "Remove from favorites" in action_texts(menu)
+    assert "Add to favorites" not in action_texts(menu)
+
+
+def test_menu_reads_current_state_not_stale_card(window: WallpaperWindow, populated) -> None:
+    db, _, _ = populated
+    stale = card_named(window, "a.png").wallpaper  # snapshot: not favorite
+    db.set_favorite(stale.id, True)                # changed behind the card
+
+    trigger(window.build_card_menu(stale), "Remove from favorites")
+
+    assert not db.get_wallpaper(stale.id).is_favorite
+
+
+def test_preview_button_toggles_favorite(window: WallpaperWindow, populated) -> None:
+    db, _, _ = populated
+    a_card = card_named(window, "a.png")
+    assert not window.favorite_button.isEnabled()  # nothing selected yet
+
+    window.select_wallpaper(a_card.wallpaper)
+    assert window.favorite_button.isEnabled()
+    assert window.favorite_button.text() == "☆  Add to favorites"
+
+    window.favorite_button.click()
+    assert db.get_wallpaper(a_card.wallpaper.id).is_favorite
+    assert window.favorite_button.text() == "★  Favorite"
+    assert window.favorite_button.property("favorite") is True
+    assert badge_shown(a_card)
+
+    window.favorite_button.click()
+    assert not db.get_wallpaper(a_card.wallpaper.id).is_favorite
+    assert window.favorite_button.text() == "☆  Add to favorites"
+    assert not badge_shown(a_card)
+    assert window.count_label.text() == "Removed from favorites"
+
+
+def test_unfavorite_in_favorites_view_removes_only_that_card(
+    window: WallpaperWindow,
+    populated,
+) -> None:
+    db, _, _ = populated
+    for name in ("a.png", "b.png", "c.png"):
+        favorite(db, window, name)
+    window.select_favorites()
+    window.search_input.setText(".png")
+    b_card = card_named(window, "b.png")
+    window.select_wallpaper(b_card.wallpaper)
+
+    trigger(window.build_card_menu(card_named(window, "a.png").wallpaper),
+            "Remove from favorites")
+    flush_deferred_deletes()
+
+    assert card_names(window) == ["b.png", "c.png"]
+    assert shiboken6.isValid(b_card)            # not rebuilt
+    assert window.search_input.text() == ".png"
+    assert window.selected_wallpaper.id == b_card.wallpaper.id
+    assert window.count_label.text() == "Removed from favorites"
+
+
+def test_unfavorite_selected_in_favorites_view_clears_preview(
+    window: WallpaperWindow,
+    populated,
+) -> None:
+    db, _, _ = populated
+    favorite(db, window, "a.png")
+    window.select_favorites()
+    window.select_wallpaper(window.cards[0].wallpaper)
+
+    window.favorite_button.click()
+
+    assert card_names(window) == []
+    assert window.selected_wallpaper is None
+    assert not window.favorite_button.isEnabled()
+
+
+def test_favorites_view_preserves_scroll_on_unfavorite(
+    qapp: QApplication,
+    db: LibraryDatabase,
+    tmp_path: Path,
+    make_image,
+) -> None:
+    for index in range(30):
+        wallpaper, _ = db.add_wallpaper(make_image(tmp_path / f"w{index:02}.png"))
+        db.set_favorite(wallpaper.id, True)
+    window = WallpaperWindow(db)
+    window.resize(850, 550)
+    window.show()
+    window.select_favorites()
+    qapp.processEvents()
+    scroll_bar = window.scroll_area.verticalScrollBar()
+    scroll_bar.setValue(scroll_bar.maximum() // 2)
+    position = scroll_bar.value()
+
+    trigger(window.build_card_menu(window.cards[-1].wallpaper), "Remove from favorites")
+    qapp.processEvents()
+
+    assert scroll_bar.value() == position
+    window.close()
+    window.deleteLater()
+
+
+def test_favorites_view_menu_has_no_collection_moves(
+    window: WallpaperWindow,
+    populated,
+) -> None:
+    db, _, _ = populated
+    updated = favorite(db, window, "a.png")
+    window.select_favorites()
+
+    texts = action_texts(window.build_card_menu(updated))
+
+    assert "Move to" not in texts
+    assert not any(t.startswith("Remove from “") for t in texts)
+
+
+def test_favorite_toggle_on_vanished_wallpaper_recovers(
+    window: WallpaperWindow,
+    populated,
+    prompts,
+) -> None:
+    db, _, _ = populated
+    a = card_named(window, "a.png").wallpaper
+    menu = window.build_card_menu(a)
+    db.delete_wallpaper(a.id)
+
+    trigger(menu, "Add to favorites")
+
+    assert len(prompts.warnings) == 1
+    assert "a.png" not in card_names(window)
+
+
+def test_favorite_survives_collection_changes(window: WallpaperWindow, populated) -> None:
+    db, space, _ = populated
+    window.select_collection(space.id)
+    a = card_named(window, "a.png").wallpaper
+    trigger(window.build_card_menu(a), "Add to favorites")
+
+    trigger(window.build_card_menu(a), "Remove from “Space”")
+    window.select_favorites()
+
+    assert card_names(window) == ["a.png"]

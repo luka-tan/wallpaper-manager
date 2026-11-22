@@ -586,3 +586,74 @@ def test_move_to_unknown_target_keeps_source(db: LibraryDatabase, three_collecti
         db.move_to_collection(wallpaper.id, space.id, 9999)
 
     assert member_ids(db, wallpaper.id) == {space.id}
+
+
+# --------------------------------------------------
+# Favorites
+# --------------------------------------------------
+
+
+def test_wallpapers_start_as_non_favorites(db: LibraryDatabase) -> None:
+    wallpaper, _ = db.add_wallpaper("/tmp/a.png")
+
+    assert wallpaper.is_favorite is False
+
+
+def test_set_favorite_round_trip(db: LibraryDatabase) -> None:
+    wallpaper, _ = db.add_wallpaper("/tmp/a.png")
+
+    marked = db.set_favorite(wallpaper.id, True)
+    assert marked.is_favorite is True
+    assert db.get_wallpaper(wallpaper.id).is_favorite is True
+
+    # Marking twice is harmless.
+    assert db.set_favorite(wallpaper.id, True).is_favorite is True
+
+    assert db.set_favorite(wallpaper.id, False).is_favorite is False
+
+
+def test_set_favorite_unknown_wallpaper(db: LibraryDatabase) -> None:
+    with pytest.raises(NotFoundError):
+        db.set_favorite(9999, True)
+
+
+def test_list_favorites_only(db: LibraryDatabase) -> None:
+    a, _ = db.add_wallpaper("/tmp/a.png")
+    b, _ = db.add_wallpaper("/tmp/b.png")
+    db.set_favorite(b.id, True)
+
+    assert [w.id for w in db.list_wallpapers(favorites_only=True)] == [b.id]
+    assert len(db.list_wallpapers()) == 2
+
+
+def test_favorites_filter_combines_with_collection(db: LibraryDatabase) -> None:
+    a, _ = db.add_wallpaper("/tmp/a.png")
+    b, _ = db.add_wallpaper("/tmp/b.png")
+    c, _ = db.add_wallpaper("/tmp/c.png")
+    space = db.create_collection("Space")
+    for wallpaper in (a, b):
+        db.add_to_collection(wallpaper.id, space.id)
+    for wallpaper in (b, c):
+        db.set_favorite(wallpaper.id, True)
+
+    assert [w.id for w in db.list_wallpapers(space.id, favorites_only=True)] == [b.id]
+
+
+def test_favorite_is_independent_of_collections(db: LibraryDatabase) -> None:
+    wallpaper, _ = db.add_wallpaper("/tmp/a.png")
+    space = db.create_collection("Space")
+    db.add_to_collection(wallpaper.id, space.id)
+    db.set_favorite(wallpaper.id, True)
+
+    db.delete_collection(space.id)
+
+    assert db.get_wallpaper(wallpaper.id).is_favorite is True
+
+
+def test_is_favorite_column_rejects_other_values(db: LibraryDatabase) -> None:
+    wallpaper, _ = db.add_wallpaper("/tmp/a.png")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        db._conn.execute(
+            "UPDATE wallpapers SET is_favorite = 2 WHERE id = ?", (wallpaper.id,)
+        )

@@ -78,8 +78,9 @@ def classify_file(path: Path) -> WallpaperType:
 def get_wallpapers(
     db: LibraryDatabase,
     collection_id: int | None = None,
+    favorites_only: bool = False,
 ) -> list[Wallpaper]:
-    """Return the library's wallpapers, or those of one collection.
+    """Return the library's wallpapers, optionally filtered.
 
     Records whose files have disappeared are kept in the database but left
     out here, so the gallery never tries to display a missing file.
@@ -87,7 +88,7 @@ def get_wallpapers(
 
     return [
         wallpaper
-        for wallpaper in db.list_wallpapers(collection_id)
+        for wallpaper in db.list_wallpapers(collection_id, favorites_only)
         if wallpaper.exists
     ]
 

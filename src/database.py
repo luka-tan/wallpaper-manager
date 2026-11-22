@@ -11,17 +11,21 @@ statement is atomic on its own. Operations made of several statements must
 be wrapped in ``with db.transaction():`` so they succeed or fail as a whole.
 """
 
+import logging
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, Self, get_args
+
+logger = logging.getLogger(__name__)
 
 WallpaperType = Literal["image", "animated", "video"]
 WALLPAPER_TYPES: tuple[str, ...] = get_args(WallpaperType)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Statements are executed one by one inside a transaction. executescript()
 # is deliberately avoided: it can commit on its own, breaking atomicity.
@@ -70,9 +74,28 @@ _SCHEMA_V1 = (
     """,
 )
 
+# Version 2: favorites. Existing wallpapers start as non-favorites.
+_UPGRADE_TO_V2 = (
+    """
+    ALTER TABLE wallpapers
+        ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0
+        CHECK (is_favorite IN (0, 1))
+    """,
+)
+
+# _MIGRATIONS[n] brings a database from version n to n + 1. A new database
+# runs every step, so new and upgraded databases always have the same schema.
+# Steps are append-only: never edit one that has shipped.
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    0: _SCHEMA_V1,
+    1: _UPGRADE_TO_V2,
+}
+
 MAX_COLLECTION_NAME_LENGTH = 100
 
-_WALLPAPER_COLUMNS = "w.id, w.path, w.filename, w.type, w.created_at"
+_WALLPAPER_COLUMNS = (
+    "w.id, w.path, w.filename, w.type, w.created_at, w.is_favorite"
+)
 _COLLECTION_COLUMNS = "c.id, c.name, c.created_at"
 
 
@@ -84,6 +107,10 @@ class NotFoundError(LookupError):
     """The requested wallpaper or collection does not exist."""
 
 
+class BackupError(RuntimeError):
+    """The pre-upgrade backup could not be created or failed verification."""
+
+
 @dataclass(frozen=True, slots=True)
 class Wallpaper:
     id: int
@@ -91,6 +118,7 @@ class Wallpaper:
     filename: str
     type: str
     created_at: str
+    is_favorite: bool = False
 
     @property
     def exists(self) -> bool:
@@ -140,7 +168,58 @@ def _to_wallpaper(row: sqlite3.Row) -> Wallpaper:
         filename=row["filename"],
         type=row["type"],
         created_at=row["created_at"],
+        is_favorite=bool(row["is_favorite"]),
     )
+
+
+def _unique_backup_path(database_path: Path, version: int) -> Path:
+    """Claim a backup file name that does not exist yet.
+
+    The file is created exclusively ("x" mode), so an existing backup can
+    never be overwritten, even by a concurrent run.
+    """
+
+    stem = database_path.stem
+    candidates = [database_path.with_name(f"{stem}.v{version}-backup.db")]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidates += [
+        database_path.with_name(f"{stem}.v{version}-backup-{stamp}-{n}.db")
+        for n in range(1, 100)
+    ]
+
+    for candidate in candidates:
+        try:
+            candidate.open("x").close()
+        except FileExistsError:
+            continue
+        return candidate
+
+    raise BackupError(f"Could not find a free backup name next to {database_path}")
+
+
+def verify_backup(path: Path, expected_version: int) -> None:
+    """Check a backup's integrity and schema version, or raise BackupError."""
+
+    try:
+        connection = sqlite3.connect(
+            f"{path.resolve().as_uri()}?mode=ro", uri=True, autocommit=True
+        )
+        try:
+            integrity = connection.execute("PRAGMA integrity_check").fetchall()
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        raise BackupError(f"Backup {path} is unreadable: {error}") from error
+
+    if integrity != [("ok",)]:
+        raise BackupError(f"Backup {path} failed the integrity check: {integrity}")
+
+    if version != expected_version:
+        raise BackupError(
+            f"Backup {path} has schema version {version}, "
+            f"expected {expected_version}."
+        )
 
 
 def _to_collection(row: sqlite3.Row) -> Collection:
@@ -162,9 +241,15 @@ class LibraryDatabase:
     """
 
     def __init__(self, path: Path | str) -> None:
+        # None for an in-memory database (nothing to back up).
+        self._path: Path | None = None
+        # Set by init_schema() when it backed up the database before an upgrade.
+        self.backup_path: Path | None = None
+
         if str(path) != ":memory:":
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
+            self._path = path
 
         self._conn = sqlite3.connect(path, autocommit=True)
         self._conn.row_factory = sqlite3.Row
@@ -246,7 +331,13 @@ class LibraryDatabase:
         return self._conn.execute("PRAGMA user_version").fetchone()[0]
 
     def init_schema(self) -> None:
-        """Create or upgrade the schema. Safe to call on every startup."""
+        """Create or upgrade the schema. Safe to call on every startup.
+
+        Before upgrading an existing database file, a verified backup is
+        written next to it (see ``backup_path``). All upgrade steps then run
+        in one transaction: if any step fails, the database stays at its old
+        version with all its data.
+        """
 
         version = self.schema_version
 
@@ -260,15 +351,47 @@ class LibraryDatabase:
         if version == SCHEMA_VERSION:
             return
 
-        # Future schema versions add their upgrade steps here, e.g.
-        # "if version < 2: add is_favorite column".
+        # A new database (version 0) has nothing worth backing up.
+        if version > 0 and self._path is not None:
+            self.backup_path = self._backup(version)
+
         with self.transaction():
-            for statement in _SCHEMA_V1:
-                self._conn.execute(statement)
+            for step in range(version, SCHEMA_VERSION):
+                for statement in _MIGRATIONS[step]:
+                    self._conn.execute(statement)
 
             # PRAGMA values cannot be bound as parameters; SCHEMA_VERSION is
             # an integer constant, so formatting it in is safe.
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+
+        if version > 0:
+            logger.info(
+                "Upgraded the library database from version %d to %d.",
+                version,
+                SCHEMA_VERSION,
+            )
+
+    def _backup(self, version: int) -> Path:
+        """Copy the database to a new file and verify the copy."""
+
+        assert self._path is not None
+        destination = _unique_backup_path(self._path, version)
+
+        try:
+            target = sqlite3.connect(destination, autocommit=True)
+            try:
+                self._conn.backup(target)
+            finally:
+                target.close()
+        except sqlite3.Error as error:
+            raise BackupError(
+                f"Could not back up the database to {destination}: {error}"
+            ) from error
+
+        verify_backup(destination, version)
+        logger.info("Backed up the library database to %s", destination)
+
+        return destination
 
     # --------------------------------------------------
     # Application metadata
@@ -344,32 +467,58 @@ class LibraryDatabase:
     def list_wallpapers(
         self,
         collection_id: int | None = None,
+        favorites_only: bool = False,
     ) -> list[Wallpaper]:
-        """Return every wallpaper, or only those in one collection.
+        """Return every wallpaper, optionally filtered.
 
-        Records whose files no longer exist are included; callers decide how
-        to present them (see ``Wallpaper.exists``).
+        ``collection_id`` keeps one collection's members; ``favorites_only``
+        keeps favorites. Both filters can be combined. Records whose files no
+        longer exist are included; callers decide how to present them (see
+        ``Wallpaper.exists``).
         """
 
-        order = "ORDER BY w.filename COLLATE NOCASE, w.id"
+        joins = ""
+        conditions = []
+        parameters: list[int] = []
 
-        if collection_id is None:
-            rows = self._conn.execute(
-                f"SELECT {_WALLPAPER_COLUMNS} FROM wallpapers AS w {order}"
-            )
-        else:
-            rows = self._conn.execute(
-                f"""
-                SELECT {_WALLPAPER_COLUMNS}
-                FROM wallpapers AS w
-                JOIN wallpaper_collections AS wc ON wc.wallpaper_id = w.id
-                WHERE wc.collection_id = ?
-                {order}
-                """,
-                (collection_id,),
-            )
+        if collection_id is not None:
+            joins = "JOIN wallpaper_collections AS wc ON wc.wallpaper_id = w.id"
+            conditions.append("wc.collection_id = ?")
+            parameters.append(collection_id)
+
+        if favorites_only:
+            conditions.append("w.is_favorite = 1")
+
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+        rows = self._conn.execute(
+            f"""
+            SELECT {_WALLPAPER_COLUMNS}
+            FROM wallpapers AS w
+            {joins}
+            {where}
+            ORDER BY w.filename COLLATE NOCASE, w.id
+            """,
+            parameters,
+        )
 
         return [_to_wallpaper(row) for row in rows]
+
+    def set_favorite(self, wallpaper_id: int, favorite: bool) -> Wallpaper:
+        """Mark or unmark a wallpaper as favorite; returns the new record."""
+
+        cursor = self._conn.execute(
+            "UPDATE wallpapers SET is_favorite = ? WHERE id = ?",
+            (int(favorite), wallpaper_id),
+        )
+
+        if cursor.rowcount == 0:
+            raise NotFoundError(f"Wallpaper {wallpaper_id} does not exist.")
+
+        wallpaper = self.get_wallpaper(wallpaper_id)
+        assert wallpaper is not None
+
+        return wallpaper
 
     def delete_wallpaper(self, wallpaper_id: int) -> bool:
         """Remove a wallpaper from the library database.

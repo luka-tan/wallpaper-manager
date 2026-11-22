@@ -168,6 +168,19 @@ class WallpaperCard(QFrame):
 
         self.load_thumbnail()
 
+        # Favorite badge: display only, in the thumbnail's top-right corner.
+        # Clicks go through to the card (approved decision P3b).
+        self.favorite_badge = QLabel("★", self.thumbnail)
+        self.favorite_badge.setObjectName("FavoriteBadge")
+        self.favorite_badge.setFixedSize(22, 22)
+        self.favorite_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.favorite_badge.move(200 - 22 - 6, 6)
+        self.favorite_badge.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        )
+        self.favorite_badge.setToolTip("Favorite")
+        self.favorite_badge.setVisible(wallpaper.is_favorite)
+
         # Wallpaper name
         self.name = QLabel(wallpaper.path.stem)
         self.name.setObjectName("CardName")
@@ -214,6 +227,13 @@ class WallpaperCard(QFrame):
 
         self.thumbnail.setPixmap(cropped)
 
+    def set_wallpaper(self, wallpaper: Wallpaper):
+        """Replace the card's record after an edit (same ID, same file)."""
+
+        assert wallpaper.id == self.wallpaper.id
+        self.wallpaper = wallpaper
+        self.favorite_badge.setVisible(wallpaper.is_favorite)
+
     def set_selected(self, selected: bool):
         self.setProperty("selected", selected)
 
@@ -240,6 +260,8 @@ class WallpaperWindow(QWidget):
         self.selected_wallpaper: Wallpaper | None = None
         self.cards: list[WallpaperCard] = []
         self.current_collection_id: int | None = None
+        # The Favorites view: no collection, favorites only.
+        self.favorites_only = False
         self.collection_buttons: dict[int, QPushButton] = {}
 
         # While running, the count label shows a temporary feedback message;
@@ -356,6 +378,36 @@ class WallpaperWindow(QWidget):
             QFrame#WallpaperCard[selected="true"] {
                 background-color: #202d2f;
                 border: 2px solid #80d4dc;
+            }
+
+            QLabel#FavoriteBadge {
+                background-color: rgba(17, 23, 25, 210);
+                color: #80d4dc;
+                border-radius: 11px;
+                font-size: 13px;
+            }
+
+            QPushButton#FavoriteButton {
+                background-color: transparent;
+                color: #b6c4c4;
+                border: 1px solid #293638;
+                border-radius: 9px;
+                padding: 10px;
+            }
+
+            QPushButton#FavoriteButton:hover {
+                border: 1px solid #668f93;
+                color: #e0e6e6;
+            }
+
+            QPushButton#FavoriteButton[favorite="true"] {
+                color: #80d4dc;
+                border: 1px solid #80d4dc;
+            }
+
+            QPushButton#FavoriteButton:disabled {
+                color: #5c6b6c;
+                border: 1px solid #222d2f;
             }
 
             QLabel#CardName {
@@ -546,6 +598,10 @@ class WallpaperWindow(QWidget):
             lambda: self.select_collection(None)
         )
 
+        self.favorites_button = QPushButton("★  Favorites")
+        self.favorites_button.setObjectName("NavigationButton")
+        self.favorites_button.clicked.connect(self.select_favorites)
+
         collections_label = QLabel("COLLECTIONS")
         collections_label.setObjectName("SectionLabel")
 
@@ -565,6 +621,7 @@ class WallpaperWindow(QWidget):
         layout.addSpacing(25)
         layout.addWidget(library_label)
         layout.addWidget(self.all_button)
+        layout.addWidget(self.favorites_button)
         layout.addSpacing(15)
         layout.addWidget(collections_label)
         layout.addLayout(self.collection_layout)
@@ -610,27 +667,39 @@ class WallpaperWindow(QWidget):
         self.update_active_buttons()
 
     def update_active_buttons(self):
-        """Highlight the sidebar entry of the collection being viewed."""
+        """Highlight the sidebar entry of the view being shown."""
 
-        buttons = [(self.all_button, None), *(
-            (button, collection_id)
-            for collection_id, button in self.collection_buttons.items()
-        )]
+        in_library = self.current_collection_id is None
+        states = [
+            (self.all_button, in_library and not self.favorites_only),
+            (self.favorites_button, in_library and self.favorites_only),
+            *(
+                (button, collection_id == self.current_collection_id)
+                for collection_id, button in self.collection_buttons.items()
+            ),
+        ]
 
-        for button, collection_id in buttons:
-            button.setProperty(
-                "active", collection_id == self.current_collection_id
-            )
+        for button, active in states:
+            button.setProperty("active", active)
             button.style().unpolish(button)
             button.style().polish(button)
 
-    def select_collection(self, collection_id: int | None):
+    def select_view(self, collection_id: int | None, favorites_only: bool):
+        """Switch the gallery to a library, favorites or collection view."""
+
         self.current_collection_id = collection_id
+        self.favorites_only = favorites_only
         self.clear_preview()
         self.update_active_buttons()
 
         self.search_input.clear()
         self.load_wallpapers()
+
+    def select_collection(self, collection_id: int | None):
+        self.select_view(collection_id, favorites_only=False)
+
+    def select_favorites(self):
+        self.select_view(None, favorites_only=True)
 
     def build_collection_menu(self, collection_id: int) -> QMenu:
         """Build the right-click menu of a sidebar collection."""
@@ -878,6 +947,11 @@ class WallpaperWindow(QWidget):
         ):
             label.setObjectName("Metadata")
 
+        self.favorite_button = QPushButton("☆  Add to favorites")
+        self.favorite_button.setObjectName("FavoriteButton")
+        self.favorite_button.setEnabled(False)
+        self.favorite_button.clicked.connect(self.toggle_selected_favorite)
+
         self.apply_button = QPushButton("Apply wallpaper")
         self.apply_button.setObjectName("ApplyButton")
         self.apply_button.setEnabled(False)
@@ -893,6 +967,7 @@ class WallpaperWindow(QWidget):
         layout.addWidget(self.collections_label)
 
         layout.addStretch()
+        layout.addWidget(self.favorite_button)
         layout.addWidget(self.apply_button)
 
         return preview
@@ -908,7 +983,9 @@ class WallpaperWindow(QWidget):
         reload_gallery() after edits: it also keeps selection and scrolling.
         """
 
-        wallpapers = get_wallpapers(self.db, self.current_collection_id)
+        wallpapers = get_wallpapers(
+            self.db, self.current_collection_id, self.favorites_only
+        )
 
         # Dispose of the previous cards. deleteLater() lets Qt destroy each
         # widget safely once control returns to the event loop.
@@ -958,6 +1035,7 @@ class WallpaperWindow(QWidget):
             # card needs its highlight.
             self.selected_wallpaper = selected_card.wallpaper
             selected_card.set_selected(True)
+            self.update_favorite_button()
 
     def remove_card(self, wallpaper_id: int):
         """Take one card out of the gallery without rebuilding the others.
@@ -991,7 +1069,10 @@ class WallpaperWindow(QWidget):
     def update_header(self):
         """Show the current view's title and wallpaper count."""
 
-        if self.current_collection_id is None:
+        if self.current_collection_id is None and self.favorites_only:
+            title = "Favorites"
+            scope = "in your favorites"
+        elif self.current_collection_id is None:
             title = "Wallpapers"
             scope = "in your library"
         else:
@@ -1087,6 +1168,24 @@ class WallpaperWindow(QWidget):
         self.size_label.setText("File size —")
         self.collections_label.setText("Collections —")
         self.apply_button.setEnabled(False)
+        self.update_favorite_button()
+
+    def update_favorite_button(self):
+        """Reflect the selected wallpaper's favorite state in the preview."""
+
+        wallpaper = self.selected_wallpaper
+        favorite = wallpaper is not None and wallpaper.is_favorite
+
+        self.favorite_button.setEnabled(wallpaper is not None)
+        self.favorite_button.setText(
+            "★  Favorite" if favorite else "☆  Add to favorites"
+        )
+        self.favorite_button.setToolTip(
+            "Remove from favorites" if favorite else ""
+        )
+        self.favorite_button.setProperty("favorite", favorite)
+        self.favorite_button.style().unpolish(self.favorite_button)
+        self.favorite_button.style().polish(self.favorite_button)
 
     def update_preview_collections(self):
         """Show which collections the selected wallpaper belongs to."""
@@ -1153,6 +1252,7 @@ class WallpaperWindow(QWidget):
         )
 
         self.update_preview_collections()
+        self.update_favorite_button()
 
         self.apply_button.setEnabled(True)
         self.apply_button.setText("Apply wallpaper")
@@ -1215,6 +1315,15 @@ class WallpaperWindow(QWidget):
         menu.addAction("Apply wallpaper").triggered.connect(
             lambda: self.apply_from_menu(wallpaper)
         )
+
+        # Read the current state: the card's snapshot may predate a change.
+        current = self.db.get_wallpaper(wallpaper.id)
+        is_favorite = current is not None and current.is_favorite
+        menu.addAction(
+            "Remove from favorites" if is_favorite else "Add to favorites"
+        ).triggered.connect(
+            lambda: self.set_wallpaper_favorite(wallpaper, not is_favorite)
+        )
         menu.addSeparator()
 
         add_menu = menu.addMenu("Add to collection")
@@ -1265,6 +1374,43 @@ class WallpaperWindow(QWidget):
         )
 
         return menu
+
+    def toggle_selected_favorite(self):
+        if self.selected_wallpaper is not None:
+            self.set_wallpaper_favorite(
+                self.selected_wallpaper,
+                not self.selected_wallpaper.is_favorite,
+            )
+
+    def set_wallpaper_favorite(self, wallpaper: Wallpaper, favorite: bool):
+        """Mark or unmark a favorite and update only what it affects."""
+
+        try:
+            updated = self.db.set_favorite(wallpaper.id, favorite)
+        except NotFoundError:
+            self.handle_stale_data()
+            return
+
+        if self.favorites_only and not favorite:
+            # Leaving the Favorites view: remove just this card.
+            self.remove_card(updated.id)
+        else:
+            card = next(
+                (c for c in self.cards if c.wallpaper.id == updated.id), None
+            )
+            if card is not None:
+                card.set_wallpaper(updated)
+
+        if (
+            self.selected_wallpaper is not None
+            and self.selected_wallpaper.id == updated.id
+        ):
+            self.selected_wallpaper = updated
+            self.update_favorite_button()
+
+        self.show_feedback(
+            "Added to favorites" if favorite else "Removed from favorites"
+        )
 
     def apply_from_menu(self, wallpaper: Wallpaper):
         self.select_wallpaper(wallpaper)
