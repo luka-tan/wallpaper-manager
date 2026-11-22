@@ -1,27 +1,33 @@
 import logging
-from pathlib import Path
+from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QPixmap
 from PySide6.QtWidgets import (
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
     QGridLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QFrame,
     QLineEdit,
     QMessageBox,
     QFileDialog,
-    QInputDialog,
+    QStyle,
+    QStyleOptionButton,
 )
 
-from .database import LibraryDatabase
+from . import dialogs
+from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
 from .matugen import generate_theme
 
 from .wallpaper import (
+    DeletionError,
+    InconsistentDeletionError,
+    delete_wallpaper_permanently,
     get_wallpapers,
     generate_thumbnail,
     apply_wallpaper,
@@ -29,13 +35,119 @@ from .wallpaper import (
 
 logger = logging.getLogger(__name__)
 
+FEEDBACK_DURATION_MS = 3000
+
+
+def plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def elide(widget: QWidget, text: str, width: int) -> str:
+    """Return ``text`` shortened with "…" to fit ``width`` in widget's font.
+
+    The widget must already be in the window, so that the stylesheet font is
+    the one being measured.
+    """
+
+    widget.ensurePolished()
+
+    return QFontMetrics(widget.font()).elidedText(
+        text, Qt.TextElideMode.ElideRight, max(1, width)
+    )
+
+
+class ElidedLabel(QLabel):
+    """A QLabel that shortens its text with "…" to fit its current width.
+
+    ``text()`` returns the full text; it is also shown as a tooltip when it
+    does not fit. Without this, a long collection name would force the whole
+    window to grow wider.
+    """
+
+    def __init__(self, text: str = ""):
+        super().__init__()
+        self.setMinimumWidth(1)
+        self._full_text = ""
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full_text = text
+        self._refresh()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def displayed_text(self) -> str:
+        return super().text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh()
+
+    def _refresh(self):
+        shown = elide(self, self._full_text, self.width())
+        super().setText(shown)
+        self.setToolTip("" if shown == self._full_text else self._full_text)
+
+
+class ElidedButton(QPushButton):
+    """A QPushButton that shortens its text with "…" to fit.
+
+    Re-elides whenever its size or font changes, so the measurement always
+    uses the final stylesheet font and the real padding. ``text()`` returns
+    the full text.
+    """
+
+    def __init__(self, text: str = ""):
+        super().__init__()
+        self._full_text = ""
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full_text = text
+        self._refresh()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def displayed_text(self) -> str:
+        return super().text()
+
+    def available_text_width(self) -> int:
+        """Width of the text area, excluding stylesheet padding."""
+
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+
+        return self.style().subElementRect(
+            QStyle.SubElement.SE_PushButtonContents, option, self
+        ).width()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._refresh()
+
+    def _refresh(self):
+        super().setText(
+            elide(self, self._full_text, self.available_text_width())
+        )
+
 
 class WallpaperCard(QFrame):
-    clicked = Signal(Path)
+    clicked = Signal(object)  # emits the card's Wallpaper
+    menu_requested = Signal(object, QPoint)  # Wallpaper, global position
 
-    def __init__(self, wallpaper: Path):
+    def __init__(self, wallpaper: Wallpaper):
         super().__init__()
 
+        # A snapshot of the database record. Identity is wallpaper.id, so two
+        # files with the same name stay distinct.
         self.wallpaper = wallpaper
 
         self.setObjectName("WallpaperCard")
@@ -57,13 +169,13 @@ class WallpaperCard(QFrame):
         self.load_thumbnail()
 
         # Wallpaper name
-        self.name = QLabel(wallpaper.stem)
+        self.name = QLabel(wallpaper.path.stem)
         self.name.setObjectName("CardName")
         self.name.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self.name.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents
         )
-        self.name.setToolTip(wallpaper.name)
+        self.name.setToolTip(wallpaper.filename)
 
         layout.addWidget(self.thumbnail)
         layout.addWidget(self.name)
@@ -72,11 +184,11 @@ class WallpaperCard(QFrame):
         # A missing, corrupt or unreadable image must only affect its own
         # card. Pillow raises many exception types, so catch broadly here.
         try:
-            thumbnail_path = generate_thumbnail(self.wallpaper)
+            thumbnail_path = generate_thumbnail(self.wallpaper.path)
         except Exception as error:
             logger.warning(
                 "Could not create a thumbnail for %s: %s",
-                self.wallpaper,
+                self.wallpaper.path,
                 error,
             )
             self.thumbnail.setText("Preview unavailable")
@@ -115,6 +227,9 @@ class WallpaperCard(QFrame):
 
         super().mousePressEvent(event)
 
+    def contextMenuEvent(self, event):
+        self.menu_requested.emit(self.wallpaper, event.globalPos())
+
 
 class WallpaperWindow(QWidget):
 
@@ -122,10 +237,16 @@ class WallpaperWindow(QWidget):
         super().__init__()
 
         self.db = db
-        self.selected_wallpaper = None
-        self.cards = []
-        self.current_collection_id = None
-        self.collection_buttons = []
+        self.selected_wallpaper: Wallpaper | None = None
+        self.cards: list[WallpaperCard] = []
+        self.current_collection_id: int | None = None
+        self.collection_buttons: dict[int, QPushButton] = {}
+
+        # While running, the count label shows a temporary feedback message;
+        # on timeout the normal count is restored.
+        self.feedback_timer = QTimer(self)
+        self.feedback_timer.setSingleShot(True)
+        self.feedback_timer.timeout.connect(self.update_header)
 
         self.setWindowTitle("Wallpaper Manager")
         self.resize(1150, 720)
@@ -190,6 +311,11 @@ class WallpaperWindow(QWidget):
             QPushButton#NavigationButton:hover {
                 background-color: #263436;
                 color: #e0e6e6;
+            }
+
+            QPushButton#NavigationButton[active="true"] {
+                background-color: #263436;
+                color: #80d4dc;
             }
 
             QLabel#PageTitle {
@@ -272,6 +398,102 @@ class WallpaperWindow(QWidget):
                 color: #899393;
             }
 
+            QMenu {
+                background-color: #192224;
+                border: 1px solid #293638;
+                padding: 6px;
+            }
+
+            QMenu::item {
+                background: transparent;
+                color: #c4d0d0;
+                padding: 7px 18px;
+                border-radius: 6px;
+            }
+
+            QMenu::item:selected {
+                background-color: #263436;
+                color: #e0e6e6;
+            }
+
+            QMenu::item:disabled {
+                color: #5c6b6c;
+            }
+
+            QMenu::separator {
+                height: 1px;
+                background: #293638;
+                margin: 5px 8px;
+            }
+
+            QDialog QPushButton {
+                background-color: #263436;
+                color: #e0e6e6;
+                border: 1px solid #293638;
+                border-radius: 8px;
+                padding: 8px 16px;
+                min-width: 70px;
+            }
+
+            QDialog QPushButton:hover {
+                background-color: #2f4144;
+                border: 1px solid #668f93;
+            }
+
+            QDialog QPushButton:default {
+                border: 1px solid #80d4dc;
+            }
+
+            QListWidget#CollectionPicker {
+                background-color: #111719;
+                border: 1px solid #293638;
+                border-radius: 8px;
+                padding: 4px;
+            }
+
+            QListWidget#CollectionPicker {
+                outline: 0;
+            }
+
+            QListWidget#CollectionPicker::item {
+                padding: 6px;
+                border-radius: 6px;
+                background: transparent;
+            }
+
+            QListWidget#CollectionPicker::indicator {
+                width: 14px;
+                height: 14px;
+                border: 1px solid #668f93;
+                border-radius: 4px;
+                background-color: #192224;
+            }
+
+            QListWidget#CollectionPicker::indicator:checked {
+                border: 1px solid #80d4dc;
+                background-color: #80d4dc;
+            }
+
+            QListWidget#CollectionPicker::item:hover {
+                background-color: #202d2f;
+            }
+
+            QListWidget#CollectionPicker::item:selected {
+                background-color: #263436;
+                color: #e0e6e6;
+            }
+
+            QPushButton#DangerButton {
+                background-color: #4a2a2c;
+                color: #f2b8b5;
+                border: 1px solid #6b3a3d;
+            }
+
+            QPushButton#DangerButton:hover {
+                background-color: #5c3134;
+                border: 1px solid #a65a5e;
+            }
+
             QScrollArea {
                 border: none;
                 background: transparent;
@@ -318,7 +540,7 @@ class WallpaperWindow(QWidget):
         library_label = QLabel("LIBRARY")
         library_label.setObjectName("SectionLabel")
 
-        self.all_button = QPushButton("◉   All wallpapers")
+        self.all_button = QPushButton("◉  All wallpapers")
         self.all_button.setObjectName("NavigationButton")
         self.all_button.clicked.connect(
             lambda: self.select_collection(None)
@@ -330,7 +552,7 @@ class WallpaperWindow(QWidget):
         self.collection_layout = QVBoxLayout()
         self.collection_layout.setSpacing(4)
 
-        self.new_collection_button = QPushButton("+   New collection")
+        self.new_collection_button = QPushButton("+  New collection")
         self.new_collection_button.setObjectName("NavigationButton")
         self.new_collection_button.clicked.connect(
             self.create_new_collection
@@ -365,53 +587,202 @@ class WallpaperWindow(QWidget):
         self.collection_buttons.clear()
 
         for collection in self.db.list_collections():
-            button = QPushButton(f"◈   {collection.name}")
+            button = ElidedButton(f"◈  {collection.name}")
             button.setObjectName("NavigationButton")
+            button.setToolTip(collection.name)
+            self.collection_layout.addWidget(button)
 
             button.clicked.connect(
                 lambda checked=False, collection_id=collection.id:
                     self.select_collection(collection_id)
             )
 
-            self.collection_layout.addWidget(button)
-            self.collection_buttons.append(button)
+            button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            button.customContextMenuRequested.connect(
+                lambda position, source=button, collection_id=collection.id:
+                    self.show_collection_menu(
+                        collection_id, source.mapToGlobal(position)
+                    )
+            )
+
+            self.collection_buttons[collection.id] = button
+
+        self.update_active_buttons()
+
+    def update_active_buttons(self):
+        """Highlight the sidebar entry of the collection being viewed."""
+
+        buttons = [(self.all_button, None), *(
+            (button, collection_id)
+            for collection_id, button in self.collection_buttons.items()
+        )]
+
+        for button, collection_id in buttons:
+            button.setProperty(
+                "active", collection_id == self.current_collection_id
+            )
+            button.style().unpolish(button)
+            button.style().polish(button)
+
     def select_collection(self, collection_id: int | None):
         self.current_collection_id = collection_id
-        self.selected_wallpaper = None
-
-        self.preview_image.clear()
-        self.preview_image.setText("Select a wallpaper")
-        self.preview_name.setText("No selection")
-        self.resolution_label.setText("Resolution —")
-        self.format_label.setText("Format —")
-        self.size_label.setText("File size —")
-        self.apply_button.setEnabled(False)
+        self.clear_preview()
+        self.update_active_buttons()
 
         self.search_input.clear()
         self.load_wallpapers()
 
-    def create_new_collection(self):
-        name, accepted = QInputDialog.getText(
-            self,
-            "New collection",
-            "Collection name:"
+    def build_collection_menu(self, collection_id: int) -> QMenu:
+        """Build the right-click menu of a sidebar collection."""
+
+        menu = QMenu(self)
+
+        rename_action = menu.addAction("Rename…")
+        rename_action.triggered.connect(
+            lambda: self.rename_collection(collection_id)
         )
 
-        if not accepted:
-            return
+        delete_action = menu.addAction("Delete collection…")
+        delete_action.triggered.connect(
+            lambda: self.delete_collection(collection_id)
+        )
 
-        try:
-            collection = self.db.create_collection(name)
-        except Exception as error:
-            QMessageBox.warning(
-                self,
-                "Collection error",
-                str(error)
-            )
+        return menu
+
+    def show_collection_menu(self, collection_id: int, position: QPoint):
+        menu = self.build_collection_menu(collection_id)
+        menu.exec(position)
+        menu.deleteLater()
+
+    def prompt_collection_name(
+        self,
+        title: str,
+        save: Callable[[str], Collection],
+        initial: str = "",
+    ) -> Collection | None:
+        """Ask for a name until ``save(name)`` succeeds or the user cancels.
+
+        Invalid or duplicate names show a warning, then the prompt reopens
+        with the rejected text so the user can correct it.
+        """
+
+        text = initial
+
+        while True:
+            name = dialogs.ask_collection_name(self, title, text)
+
+            if name is None:
+                return None
+
+            try:
+                return save(name)
+            except ValueError as error:  # includes CollectionExistsError
+                dialogs.show_warning(self, "Collection error", str(error))
+                text = name
+
+    def create_new_collection(self):
+        collection = self.prompt_collection_name(
+            "New collection",
+            self.db.create_collection,
+        )
+
+        if collection is None:
             return
 
         self.refresh_collections()
         self.select_collection(collection.id)
+        self.show_feedback(f"Created collection “{collection.name}”")
+
+    def rename_collection(self, collection_id: int):
+        collection = self.db.get_collection(collection_id)
+
+        if collection is None:
+            self.handle_missing_collection()
+            return
+
+        try:
+            renamed = self.prompt_collection_name(
+                "Rename collection",
+                lambda name: self.db.rename_collection(collection_id, name),
+                initial=collection.name,
+            )
+        except NotFoundError:
+            self.handle_missing_collection()
+            return
+
+        if renamed is None:
+            return
+
+        self.refresh_collections()
+        self.update_header()
+        self.update_preview_collections()
+        self.show_feedback(f"Renamed to “{renamed.name}”")
+
+    def delete_collection(self, collection_id: int):
+        """Delete a collection after confirmation. Wallpapers are kept."""
+
+        collection = self.db.get_collection(collection_id)
+
+        if collection is None:
+            self.handle_missing_collection()
+            return
+
+        member_count = self.db.collection_counts().get(collection_id, 0)
+
+        if not dialogs.confirm_delete_collection(
+            self, collection.name, member_count
+        ):
+            return
+
+        self.db.delete_collection(collection_id)
+        self.refresh_collections()
+
+        if self.current_collection_id == collection_id:
+            # Show the same wallpapers in "All wallpapers", keeping the
+            # search text and the selection.
+            self.current_collection_id = None
+            self.update_active_buttons()
+            self.reload_gallery()
+
+        self.update_preview_collections()
+        self.show_feedback(f"Deleted collection “{collection.name}”")
+
+    def handle_missing_collection(self):
+        """Recover when a collection was deleted behind the window's back."""
+
+        dialogs.show_warning(
+            self,
+            "Collection error",
+            "This collection no longer exists.",
+        )
+        self.refresh_collections()
+
+        if self.current_collection_id not in self.collection_buttons:
+            self.current_collection_id = None
+            self.update_active_buttons()
+            self.reload_gallery()
+
+    def handle_stale_data(self):
+        """Recover when a wallpaper or collection changed behind our back."""
+
+        dialogs.show_warning(
+            self,
+            "Library changed",
+            "This wallpaper or collection no longer exists. "
+            "The view has been refreshed.",
+        )
+        self.refresh_collections()
+
+        if (
+            self.current_collection_id is not None
+            and self.current_collection_id not in self.collection_buttons
+        ):
+            self.current_collection_id = None
+            self.update_active_buttons()
+
+        self.reload_gallery()
+        self.update_preview_collections()
+
     # --------------------------------------------------
     # Gallery
     # --------------------------------------------------
@@ -428,17 +799,16 @@ class WallpaperWindow(QWidget):
         title_container = QVBoxLayout()
         title_container.setSpacing(4)
 
-        title = QLabel("Wallpapers")
-        title.setObjectName("PageTitle")
+        self.page_title = ElidedLabel("Wallpapers")
+        self.page_title.setObjectName("PageTitle")
 
-        self.count_label = QLabel("Your collection")
+        self.count_label = ElidedLabel("Your collection")
         self.count_label.setObjectName("Subtitle")
 
-        title_container.addWidget(title)
+        title_container.addWidget(self.page_title)
         title_container.addWidget(self.count_label)
 
-        header.addLayout(title_container)
-        header.addStretch()
+        header.addLayout(title_container, 1)
 
         layout.addLayout(header)
 
@@ -497,11 +867,14 @@ class WallpaperWindow(QWidget):
         self.resolution_label = QLabel("Resolution —")
         self.format_label = QLabel("Format —")
         self.size_label = QLabel("File size —")
+        self.collections_label = QLabel("Collections —")
+        self.collections_label.setWordWrap(True)
 
         for label in (
             self.resolution_label,
             self.format_label,
             self.size_label,
+            self.collections_label,
         ):
             label.setObjectName("Metadata")
 
@@ -517,6 +890,7 @@ class WallpaperWindow(QWidget):
         layout.addWidget(self.resolution_label)
         layout.addWidget(self.format_label)
         layout.addWidget(self.size_label)
+        layout.addWidget(self.collections_label)
 
         layout.addStretch()
         layout.addWidget(self.apply_button)
@@ -528,6 +902,12 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def load_wallpapers(self):
+        """Rebuild every card for the current view.
+
+        The search filter is re-applied to the new cards. Prefer
+        reload_gallery() after edits: it also keeps selection and scrolling.
+        """
+
         wallpapers = get_wallpapers(self.db, self.current_collection_id)
 
         # Dispose of the previous cards. deleteLater() lets Qt destroy each
@@ -540,17 +920,98 @@ class WallpaperWindow(QWidget):
         self.cards.clear()
 
         for wallpaper in wallpapers:
-            card = WallpaperCard(wallpaper.path)
-            card.setProperty("matches_search", True)
+            card = WallpaperCard(wallpaper)
             card.clicked.connect(self.select_wallpaper)
+            card.menu_requested.connect(self.show_card_menu)
 
             self.cards.append(card)
 
-        self.count_label.setText(
-            f"{len(wallpapers)} wallpapers in your collection"
+        self.apply_search_filter(self.search_input.text())
+        self.update_header()
+        self.update_grid()
+
+    def reload_gallery(self):
+        """Rebuild the current view after an edit.
+
+        Keeps the search text, the selected wallpaper (by database ID, if it
+        is still in the view) and the scroll position. The scroll position
+        survives because the cards are rebuilt synchronously, before Qt
+        recalculates the scroll range (covered by a GUI test).
+        """
+
+        selected_id = (
+            None if self.selected_wallpaper is None
+            else self.selected_wallpaper.id
         )
 
+        self.load_wallpapers()
+
+        selected_card = next(
+            (card for card in self.cards if card.wallpaper.id == selected_id),
+            None,
+        )
+
+        if selected_card is None:
+            self.clear_preview()
+        else:
+            # Same wallpaper: the preview is still correct, only the new
+            # card needs its highlight.
+            self.selected_wallpaper = selected_card.wallpaper
+            selected_card.set_selected(True)
+
+    def remove_card(self, wallpaper_id: int):
+        """Take one card out of the gallery without rebuilding the others.
+
+        Keeps the search filter and the scroll position; clears the preview
+        only if that card was selected.
+        """
+
+        card = next(
+            (card for card in self.cards if card.wallpaper.id == wallpaper_id),
+            None,
+        )
+
+        if card is None:
+            return
+
+        self.cards.remove(card)
+        self.grid.removeWidget(card)
+        card.hide()
+        card.deleteLater()
+
+        if (
+            self.selected_wallpaper is not None
+            and self.selected_wallpaper.id == wallpaper_id
+        ):
+            self.clear_preview()
+
         self.update_grid()
+        self.update_header()
+
+    def update_header(self):
+        """Show the current view's title and wallpaper count."""
+
+        if self.current_collection_id is None:
+            title = "Wallpapers"
+            scope = "in your library"
+        else:
+            collection = self.db.get_collection(self.current_collection_id)
+            title = "Wallpapers" if collection is None else collection.name
+            scope = "in this collection"
+
+        self.page_title.setText(title)
+
+        # A temporary feedback message takes precedence until it expires.
+        if not self.feedback_timer.isActive():
+            self.count_label.setText(
+                f"{plural(len(self.cards), 'wallpaper')} {scope}"
+            )
+
+    def show_feedback(self, message: str):
+        """Show a short message in place of the count for a few seconds."""
+
+        self.count_label.setText(message)
+        self.feedback_timer.start(FEEDBACK_DURATION_MS)
 
     def update_grid(self):
         # Remove existing cards from the grid
@@ -597,40 +1058,71 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def filter_wallpapers(self, text):
+        self.apply_search_filter(text)
+        self.update_grid()
+
+    def apply_search_filter(self, text: str):
         query = text.lower().strip()
 
         for card in self.cards:
-            matches = query in card.wallpaper.name.lower()
+            matches = query in card.wallpaper.filename.lower()
 
             card.setProperty("matches_search", matches)
-
-        self.update_grid()
 
     # --------------------------------------------------
     # Selection
     # --------------------------------------------------
 
-    def select_wallpaper(self, wallpaper: Path):
+    def clear_preview(self):
+        self.selected_wallpaper = None
+
         for card in self.cards:
-            card.set_selected(card.wallpaper == wallpaper)
+            card.set_selected(False)
+
+        self.preview_image.clear()
+        self.preview_image.setText("Select a wallpaper")
+        self.preview_name.setText("No selection")
+        self.resolution_label.setText("Resolution —")
+        self.format_label.setText("Format —")
+        self.size_label.setText("File size —")
+        self.collections_label.setText("Collections —")
+        self.apply_button.setEnabled(False)
+
+    def update_preview_collections(self):
+        """Show which collections the selected wallpaper belongs to."""
+
+        if self.selected_wallpaper is None:
+            self.collections_label.setText("Collections —")
+            return
+
+        names = [
+            collection.name
+            for collection in self.db.get_wallpaper_collections(
+                self.selected_wallpaper.id
+            )
+        ]
+        self.collections_label.setText(
+            f"Collections  {', '.join(names) if names else '—'}"
+        )
+
+    def select_wallpaper(self, wallpaper: Wallpaper):
+        for card in self.cards:
+            card.set_selected(card.wallpaper.id == wallpaper.id)
+
+        path = wallpaper.path
 
         # The file may have been removed since the gallery was loaded.
         try:
-            size_mb = wallpaper.stat().st_size / (1024 * 1024)
+            size_mb = path.stat().st_size / (1024 * 1024)
         except OSError:
-            self.selected_wallpaper = None
-            self.preview_image.clear()
+            self.clear_preview()
             self.preview_image.setText("File not found")
-            self.preview_name.setText(wallpaper.name)
-            self.resolution_label.setText("Resolution —")
-            self.format_label.setText("Format —")
-            self.size_label.setText("File size —")
-            self.apply_button.setEnabled(False)
+            self.preview_name.setText(wallpaper.filename)
             return
 
         self.selected_wallpaper = wallpaper
 
-        image = QPixmap(str(wallpaper))
+        image = QPixmap(str(path))
 
         if not image.isNull():
             scaled = image.scaled(
@@ -650,15 +1142,17 @@ class WallpaperWindow(QWidget):
             self.preview_image.setText("Preview unavailable")
             self.resolution_label.setText("Resolution —")
 
-        self.preview_name.setText(wallpaper.name)
+        self.preview_name.setText(wallpaper.filename)
 
         self.format_label.setText(
-            f"Format  {wallpaper.suffix.upper().replace('.', '')}"
+            f"Format  {path.suffix.upper().replace('.', '')}"
         )
 
         self.size_label.setText(
             f"File size  {size_mb:.2f} MB"
         )
+
+        self.update_preview_collections()
 
         self.apply_button.setEnabled(True)
         self.apply_button.setText("Apply wallpaper")
@@ -672,7 +1166,7 @@ class WallpaperWindow(QWidget):
             return
 
         try:
-            apply_wallpaper(self.selected_wallpaper)
+            apply_wallpaper(self.selected_wallpaper.path)
         except Exception as error:
             QMessageBox.critical(
             self,
@@ -682,7 +1176,7 @@ class WallpaperWindow(QWidget):
             return
 
         try:
-            generate_theme(self.selected_wallpaper)
+            generate_theme(self.selected_wallpaper.path)
         except Exception as error:
             QMessageBox.warning(
             self,
@@ -692,3 +1186,229 @@ class WallpaperWindow(QWidget):
             return
 
         self.apply_button.setText("Applied!")
+
+    # --------------------------------------------------
+    # Wallpaper menu
+    # --------------------------------------------------
+
+    def show_card_menu(self, wallpaper: Wallpaper, position: QPoint):
+        # Right-clicking selects the card, so the preview shows what the
+        # menu acts on.
+        self.select_wallpaper(wallpaper)
+
+        menu = self.build_card_menu(wallpaper)
+        menu.exec(position)
+        menu.deleteLater()
+
+    def build_card_menu(self, wallpaper: Wallpaper) -> QMenu:
+        """Build the right-click menu of a wallpaper card."""
+
+        menu = QMenu(self)
+        collections = self.db.list_collections()
+        member_ids = {
+            c.id for c in self.db.get_wallpaper_collections(wallpaper.id)
+        }
+
+        def label(name: str) -> str:
+            return elide(menu, name, 300)
+
+        menu.addAction("Apply wallpaper").triggered.connect(
+            lambda: self.apply_from_menu(wallpaper)
+        )
+        menu.addSeparator()
+
+        add_menu = menu.addMenu("Add to collection")
+        candidates = [c for c in collections if c.id not in member_ids]
+
+        for collection in candidates:
+            add_menu.addAction(label(collection.name)).triggered.connect(
+                lambda checked=False, collection_id=collection.id:
+                    self.add_wallpaper_to_collection(wallpaper, collection_id)
+            )
+
+        if candidates:
+            add_menu.addSeparator()
+
+        add_menu.addAction("New collection…").triggered.connect(
+            lambda: self.add_wallpaper_to_new_collection(wallpaper)
+        )
+
+        menu.addAction("Collections…").triggered.connect(
+            lambda: self.edit_wallpaper_collections(wallpaper)
+        )
+
+        current = (
+            None if self.current_collection_id is None
+            else self.db.get_collection(self.current_collection_id)
+        )
+
+        # Moving and removing only make sense inside a collection view.
+        if current is not None:
+            move_menu = menu.addMenu("Move to")
+            targets = [c for c in collections if c.id != current.id]
+
+            for collection in targets:
+                move_menu.addAction(label(collection.name)).triggered.connect(
+                    lambda checked=False, collection_id=collection.id:
+                        self.move_wallpaper(wallpaper, collection_id)
+                )
+
+            move_menu.setEnabled(bool(targets))
+
+            menu.addAction(f"Remove from “{label(current.name)}”").triggered.connect(
+                lambda: self.remove_wallpaper_from_current_collection(wallpaper)
+            )
+
+        menu.addSeparator()
+        menu.addAction("Delete from library…").triggered.connect(
+            lambda: self.delete_wallpaper_from_library(wallpaper)
+        )
+
+        return menu
+
+    def apply_from_menu(self, wallpaper: Wallpaper):
+        self.select_wallpaper(wallpaper)
+        self.apply_selected()
+
+    def after_membership_change(self, wallpaper: Wallpaper):
+        """Update the view after a wallpaper's collections changed."""
+
+        member_ids = {
+            c.id for c in self.db.get_wallpaper_collections(wallpaper.id)
+        }
+
+        # In a collection view, a card that left the collection disappears.
+        if (
+            self.current_collection_id is not None
+            and self.current_collection_id not in member_ids
+        ):
+            self.remove_card(wallpaper.id)
+
+        self.update_preview_collections()
+
+    def add_wallpaper_to_collection(self, wallpaper: Wallpaper, collection_id: int):
+        try:
+            self.db.add_to_collection(wallpaper.id, collection_id)
+        except NotFoundError:
+            self.handle_stale_data()
+            return
+
+        collection = self.db.get_collection(collection_id)
+        self.after_membership_change(wallpaper)
+        self.show_feedback(f"Added to “{collection.name}”")
+
+    def add_wallpaper_to_new_collection(self, wallpaper: Wallpaper):
+        def create_and_add(name: str) -> Collection:
+            # One transaction: never a new collection without the wallpaper.
+            with self.db.transaction():
+                collection = self.db.create_collection(name)
+                self.db.add_to_collection(wallpaper.id, collection.id)
+            return collection
+
+        try:
+            collection = self.prompt_collection_name(
+                "New collection", create_and_add
+            )
+        except NotFoundError:
+            self.handle_stale_data()
+            return
+
+        if collection is None:
+            return
+
+        self.refresh_collections()
+        self.after_membership_change(wallpaper)
+        self.show_feedback(f"Added to new collection “{collection.name}”")
+
+    def edit_wallpaper_collections(self, wallpaper: Wallpaper):
+        current_ids = {
+            c.id for c in self.db.get_wallpaper_collections(wallpaper.id)
+        }
+        chosen = dialogs.choose_collections(
+            self,
+            wallpaper.filename,
+            self.db.list_collections(),
+            current_ids,
+        )
+
+        if chosen is None:
+            return
+
+        try:
+            added, removed = self.db.set_wallpaper_collections(
+                wallpaper.id, chosen
+            )
+        except NotFoundError:
+            self.handle_stale_data()
+            return
+
+        if not added and not removed:
+            return
+
+        self.after_membership_change(wallpaper)
+        self.show_feedback(
+            f"Collections updated: {len(added)} added, {len(removed)} removed"
+        )
+
+    def remove_wallpaper_from_current_collection(self, wallpaper: Wallpaper):
+        """Remove the membership only; the file and other memberships stay."""
+
+        collection_id = self.current_collection_id
+        collection = (
+            None if collection_id is None
+            else self.db.get_collection(collection_id)
+        )
+
+        if collection is None or not self.db.remove_from_collection(
+            wallpaper.id, collection_id
+        ):
+            self.handle_stale_data()
+            return
+
+        self.remove_card(wallpaper.id)
+        self.show_feedback(f"Removed from “{collection.name}”")
+
+    def move_wallpaper(self, wallpaper: Wallpaper, target_id: int):
+        """Move from the viewed collection to ``target_id``."""
+
+        try:
+            self.db.move_to_collection(
+                wallpaper.id, self.current_collection_id, target_id
+            )
+        except (NotFoundError, ValueError):
+            self.handle_stale_data()
+            return
+
+        target = self.db.get_collection(target_id)
+        self.after_membership_change(wallpaper)
+        self.show_feedback(f"Moved to “{target.name}”")
+
+    def delete_wallpaper_from_library(self, wallpaper: Wallpaper):
+        """Remove from the library and move the file to the Trash."""
+
+        if self.db.get_wallpaper(wallpaper.id) is None:
+            self.handle_stale_data()
+            return
+
+        collection_count = len(self.db.get_wallpaper_collections(wallpaper.id))
+
+        if not dialogs.confirm_delete_wallpaper(
+            self, wallpaper.filename, collection_count
+        ):
+            return
+
+        try:
+            delete_wallpaper_permanently(self.db, wallpaper.id)
+        except NotFoundError:
+            self.handle_stale_data()
+            return
+        except InconsistentDeletionError as error:
+            dialogs.show_error(self, "Deletion problem", str(error))
+            self.reload_gallery()  # the record remains, its file is missing
+            return
+        except DeletionError as error:
+            dialogs.show_error(self, "Could not delete", str(error))
+            return
+
+        self.remove_card(wallpaper.id)
+        self.show_feedback(f"Moved “{wallpaper.filename}” to the Trash")

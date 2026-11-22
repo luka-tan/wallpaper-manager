@@ -13,6 +13,9 @@ import pytest
 _SANDBOX = Path(tempfile.mkdtemp(prefix="wallpaper-manager-tests-"))
 os.environ["HOME"] = str(_SANDBOX)
 os.environ["XDG_DATA_HOME"] = str(_SANDBOX / ".local" / "share")
+# Qt's Trash code requires the data directory to exist (it always does in a
+# real session); without it, QFile.moveToTrash() fails.
+(_SANDBOX / ".local" / "share").mkdir(parents=True)
 
 # GUI tests render off-screen: no window ever appears on the desktop.
 # Forced (not setdefault) because Hyprland sessions often export "wayland".
@@ -25,6 +28,27 @@ from src.database import LibraryDatabase  # noqa: E402
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     shutil.rmtree(_SANDBOX, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def no_real_modal_dialogs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail fast instead of hanging if a test reaches a real modal dialog.
+
+    Off-screen, nobody can click a dialog, so exec() would wait forever.
+    Tests that need a dialog result patch exec() themselves.
+
+    QMenu.exec cannot be guarded this way: PySide6 ignores class-level
+    patches of it. Test menus through build_*_menu() and trigger() their
+    actions; never call show_*_menu() without stubbing the menu.
+    """
+
+    from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
+
+    def refuse(self, *args):
+        raise AssertionError(f"real modal dialog opened: {type(self).__name__}")
+
+    for cls in (QDialog, QInputDialog, QMessageBox):
+        monkeypatch.setattr(cls, "exec", refuse)
 
 
 @pytest.fixture

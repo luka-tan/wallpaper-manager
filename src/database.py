@@ -12,7 +12,7 @@ be wrapped in ``with db.transaction():`` so they succeed or fail as a whole.
 """
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +70,8 @@ _SCHEMA_V1 = (
     """,
 )
 
+MAX_COLLECTION_NAME_LENGTH = 100
+
 _WALLPAPER_COLUMNS = "w.id, w.path, w.filename, w.type, w.created_at"
 _COLLECTION_COLUMNS = "c.id, c.name, c.created_at"
 
@@ -119,6 +121,14 @@ def _validate_collection_name(name: str) -> str:
 
     if not name:
         raise ValueError("Collection name cannot be empty.")
+
+    # Enforced here rather than in the schema, so existing databases need no
+    # migration.
+    if len(name) > MAX_COLLECTION_NAME_LENGTH:
+        raise ValueError(
+            f"Collection name cannot be longer than "
+            f"{MAX_COLLECTION_NAME_LENGTH} characters."
+        )
 
     return name
 
@@ -428,6 +438,24 @@ class LibraryDatabase:
 
         return [_to_collection(row) for row in rows]
 
+    def collection_counts(self) -> dict[int, int]:
+        """Return the number of member wallpapers for every collection.
+
+        Empty collections are included with a count of 0. Counts are database
+        memberships, so records whose files are missing are included.
+        """
+
+        rows = self._conn.execute(
+            """
+            SELECT c.id, count(wc.wallpaper_id) AS members
+            FROM collections AS c
+            LEFT JOIN wallpaper_collections AS wc ON wc.collection_id = c.id
+            GROUP BY c.id
+            """
+        )
+
+        return {row["id"]: row["members"] for row in rows}
+
     def rename_collection(self, collection_id: int, new_name: str) -> Collection:
         new_name = _validate_collection_name(new_name)
 
@@ -529,3 +557,58 @@ class LibraryDatabase:
         )
 
         return [_to_collection(row) for row in rows]
+
+    def set_wallpaper_collections(
+        self,
+        wallpaper_id: int,
+        collection_ids: Iterable[int],
+    ) -> tuple[set[int], set[int]]:
+        """Make the wallpaper a member of exactly ``collection_ids``.
+
+        Applies only the differences, in one transaction: an unknown
+        collection rolls everything back. Returns ``(added, removed)``.
+        """
+
+        wanted = set(collection_ids)
+
+        with self.transaction():
+            if self.get_wallpaper(wallpaper_id) is None:
+                raise NotFoundError(f"Wallpaper {wallpaper_id} does not exist.")
+
+            current = {c.id for c in self.get_wallpaper_collections(wallpaper_id)}
+            added = wanted - current
+            removed = current - wanted
+
+            for collection_id in removed:
+                self.remove_from_collection(wallpaper_id, collection_id)
+
+            for collection_id in added:
+                self.add_to_collection(wallpaper_id, collection_id)
+
+        return added, removed
+
+    def move_to_collection(
+        self,
+        wallpaper_id: int,
+        source_id: int,
+        target_id: int,
+    ) -> None:
+        """Move a wallpaper from one collection to another, atomically.
+
+        Only these two memberships change; any other collections the
+        wallpaper belongs to are left alone. If it is already in the target,
+        it is simply removed from the source.
+        """
+
+        if source_id == target_id:
+            raise ValueError("Source and target collections are the same.")
+
+        with self.transaction():
+            if not self.remove_from_collection(wallpaper_id, source_id):
+                raise NotFoundError(
+                    "The wallpaper is not in the source collection."
+                )
+
+            # Raises NotFoundError for an unknown target, rolling back the
+            # removal above.
+            self.add_to_collection(wallpaper_id, target_id)

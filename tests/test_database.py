@@ -5,6 +5,7 @@ import pytest
 
 from src import config
 from src.database import (
+    MAX_COLLECTION_NAME_LENGTH,
     SCHEMA_VERSION,
     CollectionExistsError,
     LibraryDatabase,
@@ -232,6 +233,42 @@ def test_create_collection_rejects_empty_name(db: LibraryDatabase, name: str) ->
         db.create_collection(name)
 
 
+def test_collection_name_length_limit(db: LibraryDatabase) -> None:
+    longest = "x" * MAX_COLLECTION_NAME_LENGTH
+
+    # Surrounding whitespace is stripped before the length check.
+    assert db.create_collection(f"  {longest}  ").name == longest
+
+    with pytest.raises(ValueError, match="100 characters"):
+        db.create_collection("y" * (MAX_COLLECTION_NAME_LENGTH + 1))
+
+
+def test_rename_collection_length_limit(db: LibraryDatabase) -> None:
+    space = db.create_collection("Space")
+
+    with pytest.raises(ValueError, match="100 characters"):
+        db.rename_collection(space.id, "z" * (MAX_COLLECTION_NAME_LENGTH + 1))
+
+    assert db.get_collection(space.id).name == "Space"
+
+
+def test_collection_counts(db: LibraryDatabase) -> None:
+    a, _ = db.add_wallpaper("/tmp/a.png")
+    b, _ = db.add_wallpaper("/tmp/b.png")
+    space = db.create_collection("Space")
+    nature = db.create_collection("Nature")
+    empty = db.create_collection("Empty")
+    for wallpaper in (a, b):
+        db.add_to_collection(wallpaper.id, space.id)
+    db.add_to_collection(a.id, nature.id)
+
+    assert db.collection_counts() == {space.id: 2, nature.id: 1, empty.id: 0}
+
+
+def test_collection_counts_of_empty_library(db: LibraryDatabase) -> None:
+    assert db.collection_counts() == {}
+
+
 def test_collection_names_are_unique_ignoring_case(db: LibraryDatabase) -> None:
     db.create_collection("Space")
 
@@ -415,3 +452,137 @@ def test_snapshot_copies_data_without_modifying_file(tmp_path: Path) -> None:
 
 def test_normalize_path_expands_home(sandbox: Path) -> None:
     assert normalize_path("~/x.png") == sandbox.resolve() / "x.png"
+
+
+# --------------------------------------------------
+# set_wallpaper_collections
+# --------------------------------------------------
+
+
+@pytest.fixture
+def three_collections(db: LibraryDatabase):
+    wallpaper, _ = db.add_wallpaper("/tmp/a.png")
+    return (
+        wallpaper,
+        db.create_collection("Space"),
+        db.create_collection("Nature"),
+        db.create_collection("Minimal"),
+    )
+
+
+def member_ids(db: LibraryDatabase, wallpaper_id: int) -> set[int]:
+    return {c.id for c in db.get_wallpaper_collections(wallpaper_id)}
+
+
+def test_set_wallpaper_collections_applies_differences(
+    db: LibraryDatabase,
+    three_collections,
+) -> None:
+    wallpaper, space, nature, minimal = three_collections
+    db.add_to_collection(wallpaper.id, space.id)
+    db.add_to_collection(wallpaper.id, nature.id)
+
+    added, removed = db.set_wallpaper_collections(
+        wallpaper.id, [nature.id, minimal.id]
+    )
+
+    assert (added, removed) == ({minimal.id}, {space.id})
+    assert member_ids(db, wallpaper.id) == {nature.id, minimal.id}
+
+
+def test_set_wallpaper_collections_to_none(db: LibraryDatabase, three_collections) -> None:
+    wallpaper, space, nature, _ = three_collections
+    db.add_to_collection(wallpaper.id, space.id)
+    db.add_to_collection(wallpaper.id, nature.id)
+
+    db.set_wallpaper_collections(wallpaper.id, [])
+
+    assert member_ids(db, wallpaper.id) == set()
+    assert db.get_wallpaper(wallpaper.id) == wallpaper
+
+
+def test_set_wallpaper_collections_is_idempotent(
+    db: LibraryDatabase,
+    three_collections,
+) -> None:
+    wallpaper, space, _, _ = three_collections
+    db.set_wallpaper_collections(wallpaper.id, [space.id])
+
+    assert db.set_wallpaper_collections(wallpaper.id, [space.id]) == (set(), set())
+
+
+def test_set_wallpaper_collections_unknown_id_rolls_back(
+    db: LibraryDatabase,
+    three_collections,
+) -> None:
+    wallpaper, space, nature, _ = three_collections
+    db.add_to_collection(wallpaper.id, space.id)
+
+    with pytest.raises(NotFoundError):
+        db.set_wallpaper_collections(wallpaper.id, [nature.id, 9999])
+
+    assert member_ids(db, wallpaper.id) == {space.id}
+
+
+def test_set_collections_of_unknown_wallpaper(db: LibraryDatabase, three_collections) -> None:
+    _, space, _, _ = three_collections
+
+    with pytest.raises(NotFoundError):
+        db.set_wallpaper_collections(9999, [space.id])
+
+
+# --------------------------------------------------
+# move_to_collection
+# --------------------------------------------------
+
+
+def test_move_changes_only_source_and_target(db: LibraryDatabase, three_collections) -> None:
+    wallpaper, space, nature, minimal = three_collections
+    db.add_to_collection(wallpaper.id, space.id)
+    db.add_to_collection(wallpaper.id, minimal.id)
+
+    db.move_to_collection(wallpaper.id, space.id, nature.id)
+
+    assert member_ids(db, wallpaper.id) == {nature.id, minimal.id}
+
+
+def test_move_into_collection_already_containing_it(
+    db: LibraryDatabase,
+    three_collections,
+) -> None:
+    wallpaper, space, nature, _ = three_collections
+    db.add_to_collection(wallpaper.id, space.id)
+    db.add_to_collection(wallpaper.id, nature.id)
+
+    db.move_to_collection(wallpaper.id, space.id, nature.id)
+
+    assert member_ids(db, wallpaper.id) == {nature.id}
+
+
+def test_move_to_same_collection_is_rejected(db: LibraryDatabase, three_collections) -> None:
+    wallpaper, space, _, _ = three_collections
+    db.add_to_collection(wallpaper.id, space.id)
+
+    with pytest.raises(ValueError, match="same"):
+        db.move_to_collection(wallpaper.id, space.id, space.id)
+
+    assert member_ids(db, wallpaper.id) == {space.id}
+
+
+def test_move_when_not_in_source(db: LibraryDatabase, three_collections) -> None:
+    wallpaper, space, nature, _ = three_collections
+
+    with pytest.raises(NotFoundError, match="source"):
+        db.move_to_collection(wallpaper.id, space.id, nature.id)
+
+    assert member_ids(db, wallpaper.id) == set()
+
+
+def test_move_to_unknown_target_keeps_source(db: LibraryDatabase, three_collections) -> None:
+    wallpaper, space, _, _ = three_collections
+    db.add_to_collection(wallpaper.id, space.id)
+
+    with pytest.raises(NotFoundError):
+        db.move_to_collection(wallpaper.id, space.id, 9999)
+
+    assert member_ids(db, wallpaper.id) == {space.id}
