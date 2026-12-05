@@ -27,7 +27,7 @@ def library(tmp_path: Path, make_image) -> Path:
             moon.png
             deep/comet.webp     nested folder -> still collection "Space"
             newfile             1-byte non-image
-            animated.gif        not supported yet
+            clip.avi            unsupported format
             .directory          hidden file -> ignored
         test/                   empty folder -> empty collection
         .trash/old.png          hidden folder -> ignored
@@ -43,7 +43,7 @@ def library(tmp_path: Path, make_image) -> Path:
     make_image(space / "moon.png", color=(90, 90, 90))
     make_image(space / "deep" / "comet.webp", color=(1, 2, 3))
     (space / "newfile").write_bytes(b"\n")
-    make_image(space / "animated.gif", frames=3)
+    (space / "clip.avi").write_bytes(b"RIFF\x00\x00\x00\x00AVI ")
     (space / ".directory").write_text("[Dolphin]\n")
     (root / "test").mkdir()
     make_image(root / ".trash" / "old.png")
@@ -82,7 +82,7 @@ def test_classify_accepts_real_images(library: Path) -> None:
     ("relative", "reason"),
     [
         ("Space/newfile", "no file extension"),
-        ("Space/animated.gif", "unsupported format (.gif)"),
+        ("Space/clip.avi", "unsupported format (.avi)"),
     ],
 )
 def test_classify_rejects_unsupported(library: Path, relative: str, reason: str) -> None:
@@ -119,7 +119,7 @@ def test_migration_creates_collections_and_memberships(
     }
     assert names([item.path for item in report.skipped], library) == {
         "Space/newfile",
-        "Space/animated.gif",
+        "Space/clip.avi",
     }
 
     collections = {c.name: c for c in db.list_collections()}

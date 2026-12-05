@@ -31,10 +31,25 @@ MONITOR = "eDP-1"
 
 WALLPAPER_MODE = "cover"
 
+# Static images: the only files hyprpaper can display, so the only ones that
+# can be applied as a wallpaper for now.
 SUPPORTED_FORMATS = {
     ".png",
     ".jpg",
     ".jpeg",
     ".webp",
     ".bmp",
+}
+
+# Animated images and videos are stored in the library and shown in the
+# gallery, but cannot be applied yet (that needs mpvpaper, Phase 5).
+ANIMATED_FORMATS = {
+    ".gif",
+}
+
+VIDEO_FORMATS = {
+    ".mp4",
+    ".webm",
+    ".mkv",
+    ".mov",
 }

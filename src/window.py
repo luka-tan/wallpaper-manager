@@ -4,6 +4,7 @@ from collections.abc import Callable
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
@@ -21,8 +22,18 @@ from PySide6.QtWidgets import (
 )
 
 from . import dialogs
+from .config import WALLPAPER_DIR
+from .importer import import_files
 from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
 from .matugen import generate_theme
+from .preview import MediaPreview, VideoInfo
+from .media import (
+    VIDEO_LOADING_TEXT,
+    VIDEO_UNAVAILABLE_TEXT,
+    VIDEO_UNSUPPORTED_TEXT,
+    VideoThumbnailer,
+    read_failure_marker,
+)
 
 from .wallpaper import (
     DeletionError,
@@ -31,11 +42,30 @@ from .wallpaper import (
     get_wallpapers,
     generate_thumbnail,
     apply_wallpaper,
+    cached_thumbnail,
+    can_apply,
 )
 
 logger = logging.getLogger(__name__)
 
 FEEDBACK_DURATION_MS = 3000
+
+APPLY_UNAVAILABLE_TIP = (
+    "Animated wallpapers and videos cannot be applied yet."
+)
+
+TYPE_BADGES = {"animated": "GIF", "video": "▶ VIDEO"}
+
+
+def format_name(path) -> str:
+    return path.suffix.upper().replace(".", "")
+
+
+def format_duration(milliseconds: int) -> str:
+    seconds = round(milliseconds / 1000)
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
 
 
 def plural(count: int, noun: str) -> str:
@@ -181,6 +211,22 @@ class WallpaperCard(QFrame):
         self.favorite_badge.setToolTip("Favorite")
         self.favorite_badge.setVisible(wallpaper.is_favorite)
 
+        # Type badge: top-left corner, only for GIFs and videos. A layout
+        # sizes it, because its final size depends on the window's style
+        # sheet, which only applies once the card is in the window.
+        self.type_badge = QLabel(TYPE_BADGES.get(wallpaper.type, ""))
+        self.type_badge.setObjectName("TypeBadge")
+        self.type_badge.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        )
+        self.type_badge.setVisible(wallpaper.type in TYPE_BADGES)
+        badge_layout = QHBoxLayout(self.thumbnail)
+        badge_layout.setContentsMargins(6, 6, 6, 6)
+        badge_layout.addWidget(
+            self.type_badge,
+            alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+        )
+
         # Wallpaper name
         self.name = QLabel(wallpaper.path.stem)
         self.name.setObjectName("CardName")
@@ -194,6 +240,14 @@ class WallpaperCard(QFrame):
         layout.addWidget(self.name)
 
     def load_thumbnail(self):
+        # Set by load_thumbnail() for a video whose thumbnail must be made
+        # by the window's VideoThumbnailer (asynchronously).
+        self.needs_video_thumbnail = False
+
+        if self.wallpaper.type == "video":
+            self.load_video_thumbnail()
+            return
+
         # A missing, corrupt or unreadable image must only affect its own
         # card. Pillow raises many exception types, so catch broadly here.
         try:
@@ -207,10 +261,39 @@ class WallpaperCard(QFrame):
             self.thumbnail.setText("Preview unavailable")
             return
 
+        self.show_thumbnail(thumbnail_path)
+
+    def load_video_thumbnail(self):
+        """Use the cache or a recorded failure; otherwise ask for one."""
+
+        path = self.wallpaper.path
+        cached = cached_thumbnail(path)
+
+        if cached is not None:
+            self.show_thumbnail(cached)
+            return
+
+        reason = read_failure_marker(path)
+
+        if reason is not None:
+            self.show_thumbnail_message(VIDEO_UNSUPPORTED_TEXT, reason)
+            return
+
+        self.show_thumbnail_message(VIDEO_LOADING_TEXT)
+        self.needs_video_thumbnail = True
+
+    def show_thumbnail_message(self, text: str, tooltip: str = ""):
+        self.thumbnail.clear()
+        self.thumbnail.setText(text)
+        self.thumbnail.setWordWrap(True)
+        self.thumbnail.setToolTip(tooltip)
+
+    def show_thumbnail(self, thumbnail_path):
+        self.needs_video_thumbnail = False
         pixmap = QPixmap(str(thumbnail_path))
 
         if pixmap.isNull():
-            self.thumbnail.setText("Preview unavailable")
+            self.show_thumbnail_message("Preview unavailable")
             return
 
         scaled = pixmap.scaled(
@@ -225,6 +308,7 @@ class WallpaperCard(QFrame):
 
         cropped = scaled.copy(x, y, 200, 112)
 
+        self.thumbnail.setToolTip("")
         self.thumbnail.setPixmap(cropped)
 
     def set_wallpaper(self, wallpaper: Wallpaper):
@@ -263,6 +347,11 @@ class WallpaperWindow(QWidget):
         # The Favorites view: no collection, favorites only.
         self.favorites_only = False
         self.collection_buttons: dict[int, QPushButton] = {}
+        # Where "Add wallpaper" copies files (a parameter for the tests).
+        self.library_dir = WALLPAPER_DIR
+        # Created on first use, so a library without videos never loads
+        # the multimedia backend.
+        self.video_thumbnailer: VideoThumbnailer | None = None
 
         # While running, the count label shows a temporary feedback message;
         # on timeout the normal count is restored.
@@ -385,6 +474,28 @@ class WallpaperWindow(QWidget):
                 color: #80d4dc;
                 border-radius: 11px;
                 font-size: 13px;
+            }
+
+            QLabel#TypeBadge {
+                background-color: rgba(17, 23, 25, 210);
+                color: #e0e6e6;
+                border-radius: 6px;
+                padding: 2px 6px;
+                font-size: 10px;
+                font-weight: bold;
+            }
+
+            QPushButton#AddButton {
+                background-color: transparent;
+                color: #80d4dc;
+                border: 1px solid #293638;
+                border-radius: 9px;
+                padding: 9px 14px;
+            }
+
+            QPushButton#AddButton:hover {
+                border: 1px solid #80d4dc;
+                color: #e0e6e6;
             }
 
             QPushButton#FavoriteButton {
@@ -879,6 +990,12 @@ class WallpaperWindow(QWidget):
 
         header.addLayout(title_container, 1)
 
+        self.add_button = QPushButton("+  Add wallpaper")
+        self.add_button.setObjectName("AddButton")
+        self.add_button.setToolTip("Copy images, GIFs or videos into the library")
+        self.add_button.clicked.connect(self.add_wallpapers)
+        header.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
         layout.addLayout(header)
 
         # Search
@@ -924,10 +1041,12 @@ class WallpaperWindow(QWidget):
         title = QLabel("PREVIEW")
         title.setObjectName("SectionLabel")
 
-        self.preview_image = QLabel("Select a wallpaper")
-        self.preview_image.setObjectName("PreviewImage")
-        self.preview_image.setFixedSize(253, 170)
-        self.preview_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Still image, animated GIF or video (see preview.py).
+        self.preview = MediaPreview()
+        self.preview.video_started.connect(self.on_preview_video_started)
+        self.preview.failed.connect(self.on_preview_failed)
+        # The label used for still images and messages.
+        self.preview_image = self.preview.image_label
 
         self.preview_name = QLabel("No selection")
         self.preview_name.setObjectName("PreviewName")
@@ -958,7 +1077,7 @@ class WallpaperWindow(QWidget):
         self.apply_button.clicked.connect(self.apply_selected)
 
         layout.addWidget(title)
-        layout.addWidget(self.preview_image)
+        layout.addWidget(self.preview)
         layout.addWidget(self.preview_name)
         layout.addSpacing(5)
         layout.addWidget(self.resolution_label)
@@ -996,6 +1115,10 @@ class WallpaperWindow(QWidget):
 
         self.cards.clear()
 
+        # Thumbnails queued for the previous view are no longer needed.
+        if self.video_thumbnailer is not None:
+            self.video_thumbnailer.clear_pending()
+
         for wallpaper in wallpapers:
             card = WallpaperCard(wallpaper)
             card.clicked.connect(self.select_wallpaper)
@@ -1003,9 +1126,87 @@ class WallpaperWindow(QWidget):
 
             self.cards.append(card)
 
+            if card.needs_video_thumbnail:
+                self.request_video_thumbnail(wallpaper.path)
+
         self.apply_search_filter(self.search_input.text())
         self.update_header()
         self.update_grid()
+
+    # --------------------------------------------------
+    # Video thumbnails
+    # --------------------------------------------------
+
+    def request_video_thumbnail(self, path):
+        if self.video_thumbnailer is None:
+            self.video_thumbnailer = VideoThumbnailer(self)
+            self.video_thumbnailer.ready.connect(self.on_video_thumbnail_ready)
+            self.video_thumbnailer.failed.connect(self.on_video_thumbnail_failed)
+
+        self.video_thumbnailer.request(path)
+
+    def on_video_thumbnail_ready(self, video, thumbnail):
+        for card in self.cards:
+            if card.wallpaper.path == video:
+                card.show_thumbnail(thumbnail)
+
+    def on_video_thumbnail_failed(self, video, message: str, definitive: bool):
+        text = VIDEO_UNSUPPORTED_TEXT if definitive else VIDEO_UNAVAILABLE_TEXT
+
+        for card in self.cards:
+            if card.wallpaper.path == video:
+                card.needs_video_thumbnail = False
+                card.show_thumbnail_message(text, message)
+
+    def closeEvent(self, event):
+        self.preview.stop()
+
+        if self.video_thumbnailer is not None:
+            self.video_thumbnailer.cancel()
+
+        super().closeEvent(event)
+
+    # --------------------------------------------------
+    # Adding wallpapers
+    # --------------------------------------------------
+
+    def add_wallpapers(self):
+        """Ask for files and copy them into the library (see importer.py).
+
+        From a collection view, the new wallpapers join that collection.
+        Nothing is applied.
+        """
+
+        files = dialogs.choose_wallpaper_files(self)
+
+        if not files:
+            return  # cancelled
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            report = import_files(
+                self.db, files, self.current_collection_id, self.library_dir
+            )
+        except NotFoundError:
+            report = None
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if report is None:
+            self.handle_missing_collection()
+            return
+
+        if report.added:
+            self.reload_gallery()  # keeps search, selection and scrolling
+
+        count = len(report.added)
+        message = f"Added {plural(count, 'wallpaper')}" if count else "Nothing added"
+        if count and self.favorites_only:
+            message += " (see All wallpapers)"
+        self.show_feedback(message)
+
+        if report.has_problems:
+            dialogs.show_import_report(self, report)
 
     def reload_gallery(self):
         """Rebuild the current view after an edit.
@@ -1160,14 +1361,14 @@ class WallpaperWindow(QWidget):
         for card in self.cards:
             card.set_selected(False)
 
-        self.preview_image.clear()
-        self.preview_image.setText("Select a wallpaper")
+        self.preview.show_message("Select a wallpaper")  # stops any playback
         self.preview_name.setText("No selection")
         self.resolution_label.setText("Resolution —")
         self.format_label.setText("Format —")
         self.size_label.setText("File size —")
         self.collections_label.setText("Collections —")
         self.apply_button.setEnabled(False)
+        self.apply_button.setToolTip("")
         self.update_favorite_button()
 
     def update_favorite_button(self):
@@ -1215,37 +1416,30 @@ class WallpaperWindow(QWidget):
             size_mb = path.stat().st_size / (1024 * 1024)
         except OSError:
             self.clear_preview()
-            self.preview_image.setText("File not found")
+            self.preview.show_message("File not found")
             self.preview_name.setText(wallpaper.filename)
             return
 
         self.selected_wallpaper = wallpaper
 
-        image = QPixmap(str(path))
-
-        if not image.isNull():
-            scaled = image.scaled(
-                253,
-                170,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-
-            self.preview_image.setPixmap(scaled)
-
-            self.resolution_label.setText(
-                f"Resolution  {image.width()} × {image.height()}"
-            )
+        # Videos never go through QPixmap; their size arrives with the
+        # first frame (on_preview_video_started).
+        if wallpaper.type == "video":
+            self.preview.show_video(path)
+            size = None
+        elif wallpaper.type == "animated":
+            size = self.preview.show_gif(path)
         else:
-            self.preview_image.clear()
-            self.preview_image.setText("Preview unavailable")
-            self.resolution_label.setText("Resolution —")
+            size = self.preview.show_image(path)
+
+        self.resolution_label.setText(
+            "Resolution —" if size is None
+            else f"Resolution  {size.width()} × {size.height()}"
+        )
 
         self.preview_name.setText(wallpaper.filename)
 
-        self.format_label.setText(
-            f"Format  {path.suffix.upper().replace('.', '')}"
-        )
+        self.format_label.setText(f"Format  {format_name(path)}")
 
         self.size_label.setText(
             f"File size  {size_mb:.2f} MB"
@@ -1254,8 +1448,39 @@ class WallpaperWindow(QWidget):
         self.update_preview_collections()
         self.update_favorite_button()
 
-        self.apply_button.setEnabled(True)
+        applicable = can_apply(wallpaper)
+        self.apply_button.setEnabled(applicable)
         self.apply_button.setText("Apply wallpaper")
+        self.apply_button.setToolTip("" if applicable else APPLY_UNAVAILABLE_TIP)
+
+    def is_selected_path(self, path) -> bool:
+        return (
+            self.selected_wallpaper is not None
+            and self.selected_wallpaper.path == path
+        )
+
+    def on_preview_video_started(self, path, info: VideoInfo):
+        if not self.is_selected_path(path):
+            return  # a newer selection already replaced it
+
+        self.resolution_label.setText(f"Resolution  {info.width} × {info.height}")
+        details = [format_name(path)]
+        if info.codec:
+            details.append(info.codec)
+        if info.duration_ms > 0:
+            details.append(format_duration(info.duration_ms))
+        self.format_label.setText(f"Format  {' · '.join(details)}")
+
+    def on_preview_failed(self, path, message: str, definitive: bool):
+        if not definitive:
+            return
+
+        # Keep the card consistent with the preview (unless it already has
+        # a real thumbnail).
+        for card in self.cards:
+            if card.wallpaper.path == path and card.thumbnail.pixmap().isNull():
+                card.needs_video_thumbnail = False
+                card.show_thumbnail_message(VIDEO_UNSUPPORTED_TEXT, message)
 
     # --------------------------------------------------
     # Apply
@@ -1263,6 +1488,11 @@ class WallpaperWindow(QWidget):
 
     def apply_selected(self):
         if self.selected_wallpaper is None:
+            return
+
+        # The button and menu entry are disabled for these; this is a
+        # second guard so a GIF or video never reaches hyprpaper.
+        if not can_apply(self.selected_wallpaper):
             return
 
         try:
@@ -1312,9 +1542,13 @@ class WallpaperWindow(QWidget):
         def label(name: str) -> str:
             return elide(menu, name, 300)
 
-        menu.addAction("Apply wallpaper").triggered.connect(
-            lambda: self.apply_from_menu(wallpaper)
-        )
+        apply_action = menu.addAction("Apply wallpaper")
+        apply_action.triggered.connect(lambda: self.apply_from_menu(wallpaper))
+
+        if not can_apply(wallpaper):
+            apply_action.setEnabled(False)
+            apply_action.setToolTip(APPLY_UNAVAILABLE_TIP)
+            menu.setToolTipsVisible(True)
 
         # Read the current state: the card's snapshot may predate a change.
         current = self.db.get_wallpaper(wallpaper.id)
@@ -1542,6 +1776,10 @@ class WallpaperWindow(QWidget):
             self, wallpaper.filename, collection_count
         ):
             return
+
+        # Release the file before moving it to the Trash.
+        if self.preview.current_path == wallpaper.path:
+            self.clear_preview()
 
         try:
             delete_wallpaper_permanently(self.db, wallpaper.id)

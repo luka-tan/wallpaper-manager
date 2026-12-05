@@ -14,11 +14,6 @@ from src.database import Collection, LibraryDatabase, Wallpaper
 from src.window import WallpaperCard, WallpaperWindow
 
 
-@pytest.fixture(scope="session")
-def qapp() -> QApplication:
-    return QApplication.instance() or QApplication([])
-
-
 @dataclass
 class FakePrompts:
     """Stands in for every modal dialog (a real one would block the test)."""
@@ -34,6 +29,10 @@ class FakePrompts:
     picker_calls: list[tuple[str, list[str], set[int]]] = field(
         default_factory=list
     )
+    # "Add wallpaper" file dialog: the files to "choose" ([] = cancel).
+    files_to_add: list[Path] = field(default_factory=list)
+    file_dialogs: int = 0
+    import_reports: list = field(default_factory=list)
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +67,17 @@ def prompts(monkeypatch: pytest.MonkeyPatch) -> FakePrompts:
     monkeypatch.setattr(dialogs, "confirm_delete_collection", confirm)
     monkeypatch.setattr(dialogs, "confirm_delete_wallpaper", confirm)
     monkeypatch.setattr(dialogs, "choose_collections", choose_collections)
+
+    def choose_wallpaper_files(parent):
+        fake.file_dialogs += 1
+        return list(fake.files_to_add)
+
+    monkeypatch.setattr(dialogs, "choose_wallpaper_files", choose_wallpaper_files)
+    monkeypatch.setattr(
+        dialogs,
+        "show_import_report",
+        lambda parent, report: fake.import_reports.append(report),
+    )
 
     return fake
 
@@ -1479,3 +1489,825 @@ def test_favorite_survives_collection_changes(window: WallpaperWindow, populated
     window.select_favorites()
 
     assert card_names(window) == ["a.png"]
+
+
+# --------------------------------------------------
+# Animated wallpapers and videos (Phase 4a)
+# --------------------------------------------------
+
+MEDIA_FIXTURES = Path(__file__).parent / "fixtures" / "media"
+
+
+@pytest.fixture
+def media_window(
+    qapp: QApplication,
+    db: LibraryDatabase,
+    tmp_path: Path,
+    make_image,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[WallpaperWindow]:
+    """A library with one image, one GIF and one video."""
+
+    import shutil
+
+    db.add_wallpaper(make_image(tmp_path / "still.png"), "image")
+    db.add_wallpaper(make_image(tmp_path / "loop.gif", frames=3), "animated")
+    clip = tmp_path / "clip.mp4"
+    shutil.copy(MEDIA_FIXTURES / "h264.mp4", clip)
+    db.add_wallpaper(clip, "video")
+
+    window = WallpaperWindow(db)
+    yield window
+    window.close()
+    window.deleteLater()
+    flush_deferred_deletes()
+
+
+def menu_action(menu, text: str):
+    return next(a for a in menu.actions() if a.text() == text)
+
+
+def test_apply_button_follows_wallpaper_type(media_window: WallpaperWindow) -> None:
+    window = media_window
+
+    window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
+    assert not window.apply_button.isEnabled()
+    assert "cannot be applied yet" in window.apply_button.toolTip()
+
+    window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
+    assert not window.apply_button.isEnabled()
+
+    window.select_wallpaper(card_named(window, "still.png").wallpaper)
+    assert window.apply_button.isEnabled()
+    assert window.apply_button.toolTip() == ""
+
+    window.clear_preview()
+    assert window.apply_button.toolTip() == ""
+
+
+def test_card_menu_disables_apply_for_gifs_and_videos(
+    media_window: WallpaperWindow,
+) -> None:
+    for name, enabled in (("still.png", True), ("loop.gif", False), ("clip.mp4", False)):
+        menu = media_window.build_card_menu(card_named(media_window, name).wallpaper)
+        action = menu_action(menu, "Apply wallpaper")
+
+        assert action.isEnabled() is enabled
+        assert ("cannot be applied yet" in action.toolTip()) is not enabled
+
+
+def test_apply_selected_never_applies_a_video(
+    media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.window as window_module
+
+    calls = []
+    monkeypatch.setattr(window_module, "apply_wallpaper", calls.append)
+    monkeypatch.setattr(window_module, "generate_theme", calls.append)
+
+    media_window.select_wallpaper(card_named(media_window, "clip.mp4").wallpaper)
+    media_window.apply_selected()
+
+    assert calls == []
+
+
+def test_gif_preview_is_animated(media_window: WallpaperWindow) -> None:
+    media_window.select_wallpaper(card_named(media_window, "loop.gif").wallpaper)
+
+    movie = media_window.preview.movie
+    assert movie is not None and movie.frameCount() == 3
+    assert media_window.preview.currentWidget() is media_window.preview.movie_label
+    assert media_window.resolution_label.text() == "Resolution  64 × 40"
+    assert media_window.format_label.text() == "Format  GIF"
+
+
+def test_gif_card_has_a_thumbnail(media_window: WallpaperWindow) -> None:
+    card = card_named(media_window, "loop.gif")
+
+    assert not card.thumbnail.pixmap().isNull()
+
+
+def test_video_preview_plays_and_shows_details(
+    media_window: WallpaperWindow, wait_until
+) -> None:
+    card = card_named(media_window, "clip.mp4")
+
+    media_window.select_wallpaper(card.wallpaper)
+
+    # Until the first frame, only what the file name says is known.
+    assert media_window.resolution_label.text() == "Resolution —"
+    assert media_window.format_label.text() == "Format  MP4"
+    assert media_window.size_label.text().startswith("File size  0.0")
+
+    assert wait_until(lambda: media_window.preview.is_playing_video)
+    assert media_window.preview.currentWidget() is media_window.preview.video_widget
+    assert media_window.resolution_label.text() == "Resolution  128 × 72"
+    assert media_window.format_label.text() == "Format  MP4 · H264 · 0:02"
+
+
+def test_video_is_never_decoded_as_an_image(
+    qapp: QApplication,
+    db: LibraryDatabase,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    import src.window as window_module
+
+    clip = tmp_path / "clip.webm"
+    shutil.copy(MEDIA_FIXTURES / "vp9.webm", clip)
+    video, _ = db.add_wallpaper(clip, "video")
+
+    thumbnails = []
+    monkeypatch.setattr(window_module, "generate_thumbnail", thumbnails.append)
+    pixmaps = []
+    real_pixmap = window_module.QPixmap
+    monkeypatch.setattr(
+        window_module,
+        "QPixmap",
+        lambda *args: pixmaps.append(args) or real_pixmap(*args),
+    )
+
+    window = WallpaperWindow(db)
+    window.select_wallpaper(video)
+
+    assert thumbnails == []
+    assert all(str(clip) not in map(str, args) for args in pixmaps)
+    window.close()
+    window.deleteLater()
+    flush_deferred_deletes()
+
+
+def test_favorites_and_collections_work_for_videos(
+    media_window: WallpaperWindow, db: LibraryDatabase
+) -> None:
+    space = db.create_collection("Space")
+    media_window.reload_gallery()
+    video = card_named(media_window, "clip.mp4").wallpaper
+
+    trigger(media_window.build_card_menu(video), "Add to favorites")
+    media_window.add_wallpaper_to_collection(video, space.id)
+
+    media_window.select_favorites()
+    assert card_names(media_window) == ["clip.mp4"]
+    media_window.select_collection(space.id)
+    assert card_names(media_window) == ["clip.mp4"]
+
+
+def test_search_finds_gifs_and_videos(media_window: WallpaperWindow) -> None:
+    media_window.search_input.setText("clip")
+    assert visible_names(media_window) == ["clip.mp4"]
+
+    media_window.search_input.setText("loop")
+    assert visible_names(media_window) == ["loop.gif"]
+
+
+# --------------------------------------------------
+# Video thumbnails in the gallery (Phase 4b)
+# --------------------------------------------------
+
+
+@pytest.fixture
+def video_library(
+    db: LibraryDatabase,
+    tmp_path: Path,
+    make_image,
+    monkeypatch: pytest.MonkeyPatch,
+) -> LibraryDatabase:
+    """An image, a GIF, two playable videos and an AV1 video; private cache."""
+
+    import shutil
+
+    from src import wallpaper as wallpaper_module
+
+    monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
+
+    db.add_wallpaper(make_image(tmp_path / "still.png"), "image")
+    db.add_wallpaper(make_image(tmp_path / "loop.gif", frames=3), "animated")
+    for name in ("h264.mp4", "vp9.webm", "av1.mkv"):
+        shutil.copy(MEDIA_FIXTURES / name, tmp_path / name)
+        db.add_wallpaper(tmp_path / name, "video")
+
+    return db
+
+
+@pytest.fixture
+def open_window(qapp: QApplication):
+    windows: list[WallpaperWindow] = []
+
+    def factory(db: LibraryDatabase) -> WallpaperWindow:
+        window = WallpaperWindow(db)
+        windows.append(window)
+        return window
+
+    yield factory
+
+    for window in windows:
+        window.close()
+        window.deleteLater()
+    flush_deferred_deletes()
+
+
+def has_picture(card: WallpaperCard) -> bool:
+    return not card.thumbnail.pixmap().isNull()
+
+
+def test_gallery_opens_without_waiting_for_videos(
+    video_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(video_library)
+
+    for name in ("h264.mp4", "vp9.webm", "av1.mkv"):
+        card = card_named(window, name)
+        assert card.thumbnail.text() == "Loading preview…"
+        assert not has_picture(card)
+
+    # Images and GIFs keep their immediate thumbnails.
+    assert has_picture(card_named(window, "still.png"))
+    assert has_picture(card_named(window, "loop.gif"))
+
+
+def test_video_thumbnails_arrive_in_the_cards(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(video_library)
+    playable = [card_named(window, n) for n in ("h264.mp4", "vp9.webm")]
+    av1 = card_named(window, "av1.mkv")
+
+    assert wait_until(
+        lambda: all(has_picture(c) for c in playable)
+        and av1.thumbnail.text() != "Loading preview…"
+    )
+
+    assert av1.thumbnail.text() == "Video cannot be previewed"
+    assert "could be decoded" in av1.thumbnail.toolTip()
+    assert "AV1" not in av1.thumbnail.toolTip()
+
+
+def test_type_badges(video_library: LibraryDatabase, open_window) -> None:
+    window = open_window(video_library)
+
+    def badge(name: str) -> tuple[bool, str]:
+        label = card_named(window, name).type_badge
+        return label.isVisibleTo(card_named(window, name)), label.text()
+
+    assert badge("still.png")[0] is False
+    assert badge("loop.gif") == (True, "GIF")
+    assert badge("h264.mp4") == (True, "▶ VIDEO")
+
+
+def test_one_video_player_for_the_whole_gallery(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    window = open_window(video_library)
+
+    assert len(window.findChildren(QMediaPlayer)) == 1
+    window.select_view(None, False)  # rebuilds every card
+    window.reload_gallery()
+    assert len(window.findChildren(QMediaPlayer)) == 1
+
+
+def test_library_without_videos_never_loads_the_video_backend(
+    window: WallpaperWindow,
+) -> None:
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    assert window.video_thumbnailer is None
+    assert window.findChildren(QMediaPlayer) == []
+
+
+def test_second_start_uses_cache_and_recorded_failures(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    first = open_window(video_library)
+    assert wait_until(
+        lambda: first.video_thumbnailer is not None
+        and not first.video_thumbnailer.busy
+        and not first.video_thumbnailer.pending
+    )
+
+    second = open_window(video_library)
+
+    # Everything is known: no decoding, no player at all.
+    assert second.video_thumbnailer is None
+    assert has_picture(card_named(second, "h264.mp4"))
+    assert has_picture(card_named(second, "vp9.webm"))
+    assert card_named(second, "av1.mkv").thumbnail.text() == "Video cannot be previewed"
+
+
+def test_timeout_shows_unavailable_and_retries_next_start(
+    video_library: LibraryDatabase,
+    open_window,
+    wait_until,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src import media
+
+    monkeypatch.setattr(media, "VIDEO_THUMBNAIL_TIMEOUT_MS", 1)
+    first = open_window(video_library)
+    card = card_named(first, "h264.mp4")
+
+    assert wait_until(lambda: card.thumbnail.text() == "Preview unavailable")
+    assert "tried again" in card.thumbnail.toolTip()
+
+    monkeypatch.setattr(media, "VIDEO_THUMBNAIL_TIMEOUT_MS", 3000)
+    second = open_window(video_library)
+    card = card_named(second, "h264.mp4")
+
+    assert card.thumbnail.text() == "Loading preview…"
+    assert wait_until(lambda: has_picture(card))
+
+
+def test_rebuilding_the_gallery_drops_queued_requests(
+    video_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(video_library)
+    thumbnailer = window.video_thumbnailer
+    assert thumbnailer is not None and len(thumbnailer.pending) == 2
+
+    collection = video_library.create_collection("Empty")
+    window.select_collection(collection.id)
+
+    assert thumbnailer.pending == []
+
+
+def test_closing_the_window_stops_thumbnailing(
+    video_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(video_library)
+    thumbnailer = window.video_thumbnailer
+
+    window.close()
+
+    assert not thumbnailer.busy
+    assert thumbnailer.pending == []
+
+
+def test_deleting_a_video_removes_its_cached_files(
+    video_library: LibraryDatabase,
+    open_window,
+    wait_until,
+    prompts,
+) -> None:
+    # The file goes to the sandbox Trash (HOME is redirected in conftest).
+    from src.wallpaper import failure_marker_path, thumbnail_path_for
+
+    window = open_window(video_library)
+    assert wait_until(
+        lambda: not window.video_thumbnailer.busy
+        and not window.video_thumbnailer.pending
+    )
+    av1 = card_named(window, "av1.mkv").wallpaper
+    assert failure_marker_path(av1.path).exists()
+
+    window.delete_wallpaper_from_library(av1)
+
+    assert not failure_marker_path(av1.path).exists()
+    assert not thumbnail_path_for(av1.path).exists()
+
+
+def test_type_badges_are_not_truncated(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(video_library)
+    window.show()
+    QCoreApplication.processEvents()
+
+    for name in ("loop.gif", "h264.mp4"):
+        badge = card_named(window, name).type_badge
+        # The style sheet (bold, padding) applies after the card is created;
+        # the badge must still be wide enough for its text.
+        assert badge.width() >= badge.sizeHint().width()
+        assert badge.fontMetrics().horizontalAdvance(badge.text()) <= badge.contentsRect().width()
+
+
+# --------------------------------------------------
+# Animated preview in the window (Phase 4c)
+# --------------------------------------------------
+
+
+def all_players(window: WallpaperWindow):
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    return window.findChildren(QMediaPlayer)
+
+
+def no_player_active(window: WallpaperWindow) -> bool:
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    return all(
+        player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+        and player.source().isEmpty()
+        for player in all_players(window)
+    )
+
+
+@pytest.mark.parametrize("name", ["a.png", "b.jpg", "c.jpeg", "d.webp", "e.bmp"])
+def test_still_image_preview_is_unchanged(
+    qapp: QApplication, db: LibraryDatabase, tmp_path: Path, make_image, open_window, name
+) -> None:
+    db.add_wallpaper(make_image(tmp_path / name), "image")
+    window = open_window(db)
+
+    window.select_wallpaper(window.cards[0].wallpaper)
+
+    assert not window.preview_image.pixmap().isNull()
+    assert window.preview.currentWidget() is window.preview_image
+    assert window.resolution_label.text() == "Resolution  64 × 40"
+    assert window.format_label.text() == f"Format  {Path(name).suffix[1:].upper()}"
+    assert window.apply_button.isEnabled()
+    assert window.preview.player is None and window.preview.movie is None
+    assert all_players(window) == []
+
+
+def test_selecting_another_card_stops_the_video(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(video_library)
+    window.select_wallpaper(card_named(window, "h264.mp4").wallpaper)
+    assert wait_until(lambda: window.preview.is_playing_video)
+    player = window.preview.player
+
+    window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
+
+    assert window.preview.player is None
+    assert player.source().isEmpty()
+    assert window.preview.movie is not None
+
+
+def test_changing_view_stops_the_preview(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(video_library)
+    window.select_wallpaper(card_named(window, "vp9.webm").wallpaper)
+    assert wait_until(lambda: window.preview.is_playing_video)
+
+    window.select_favorites()
+
+    assert window.preview.player is None
+    assert window.preview_image.text() == "Select a wallpaper"
+
+
+def test_closing_during_playback_leaves_no_active_player(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(video_library)
+    window.select_wallpaper(card_named(window, "h264.mp4").wallpaper)
+    assert wait_until(lambda: window.preview.is_playing_video)
+    assert window.video_thumbnailer is not None
+
+    window.close()
+
+    assert window.preview.player is None
+    assert no_player_active(window)
+    flush_deferred_deletes()
+    # Only the (stopped, empty) thumbnail player is left.
+    assert len(all_players(window)) == 1
+    assert no_player_active(window)
+
+
+def test_rapid_selection_in_the_window(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(video_library)
+    names = ["h264.mp4", "still.png", "av1.mkv", "loop.gif", "vp9.webm", "h264.mp4", "vp9.webm"]
+
+    for name in names:
+        window.select_wallpaper(card_named(window, name).wallpaper)
+
+    assert wait_until(lambda: window.preview.is_playing_video)
+    assert window.preview_name.text() == "vp9.webm"
+    assert window.format_label.text() == "Format  WEBM · VP9 · 0:02"
+    assert window.preview.current_path == card_named(window, "vp9.webm").wallpaper.path
+
+
+def test_late_video_details_do_not_overwrite_a_newer_selection(
+    video_library: LibraryDatabase, open_window
+) -> None:
+    from src.preview import VideoInfo
+
+    window = open_window(video_library)
+    old = card_named(window, "h264.mp4").wallpaper
+    window.select_wallpaper(card_named(window, "still.png").wallpaper)
+
+    window.on_preview_video_started(old.path, VideoInfo(1920, 1080, 5000, "H264"))
+
+    assert window.resolution_label.text() == "Resolution  64 × 40"
+    assert window.format_label.text() == "Format  PNG"
+
+
+def test_definitive_preview_failure_updates_a_card_without_thumbnail(
+    video_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(video_library)
+    card = card_named(window, "av1.mkv")
+    assert card.thumbnail.text() == "Loading preview…"
+
+    window.on_preview_failed(card.wallpaper.path, "Reason.", True)
+
+    assert card.thumbnail.text() == "Video cannot be previewed"
+    assert card.thumbnail.toolTip() == "Reason."
+
+
+def test_temporary_preview_failure_leaves_the_card_alone(
+    video_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(video_library)
+    card = card_named(window, "av1.mkv")
+
+    window.on_preview_failed(card.wallpaper.path, "Reason.", False)
+
+    assert card.thumbnail.text() == "Loading preview…"
+
+
+def test_av1_preview_shows_a_generic_message(
+    video_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(video_library)
+    window.select_wallpaper(card_named(window, "av1.mkv").wallpaper)
+
+    assert wait_until(lambda: window.preview_image.text().startswith("Video cannot be previewed"))
+    assert "AV1" not in window.preview_image.text()
+    assert window.resolution_label.text() == "Resolution —"
+    assert not window.apply_button.isEnabled()
+
+
+def test_video_file_is_released_before_deletion(
+    video_library: LibraryDatabase,
+    open_window,
+    wait_until,
+    prompts,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.window as window_module
+
+    window = open_window(video_library)
+    clip = card_named(window, "h264.mp4").wallpaper
+    window.select_wallpaper(clip)
+    assert wait_until(lambda: window.preview.is_playing_video)
+    player = window.preview.player
+    seen = []
+    real_delete = window_module.delete_wallpaper_permanently
+
+    def checking_delete(db, wallpaper_id):
+        seen.append((window.preview.player, player.source().isEmpty()))
+        return real_delete(db, wallpaper_id)
+
+    monkeypatch.setattr(window_module, "delete_wallpaper_permanently", checking_delete)
+
+    window.delete_wallpaper_from_library(clip)
+
+    assert seen == [(None, True)]
+    assert "h264.mp4" not in card_names(window)
+
+
+# --------------------------------------------------
+# Add wallpaper
+# --------------------------------------------------
+
+
+@pytest.fixture
+def adding(window: WallpaperWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The window, with a temporary library folder, cache and source folder."""
+
+    from src import wallpaper as wallpaper_module
+
+    window.library_dir = tmp_path / "Library"
+    monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    return window, downloads
+
+
+def test_add_button_is_in_the_header(window: WallpaperWindow) -> None:
+    assert window.add_button.text() == "+  Add wallpaper"
+    assert window.add_button.isEnabled()
+
+
+def test_cancelling_the_file_dialog_changes_nothing(adding, prompts, populated) -> None:
+    window, _ = adding
+    db, _, _ = populated
+    before = card_names(window)
+    prompts.files_to_add = []
+
+    window.add_button.click()
+
+    assert prompts.file_dialogs == 1
+    assert card_names(window) == before
+    assert len(db.list_wallpapers()) == 4
+    assert prompts.import_reports == []
+    assert not window.library_dir.exists() or not any(window.library_dir.iterdir())
+
+
+def test_adding_an_image_refreshes_the_gallery(adding, prompts, make_image) -> None:
+    window, downloads = adding
+    prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
+
+    window.add_button.click()
+
+    card = card_named(window, "new.png")
+    assert not card.thumbnail.pixmap().isNull()
+    assert window.count_label.text() == "Added 1 wallpaper"
+    assert prompts.import_reports == []  # nothing to report
+    assert (window.library_dir / "new.png").exists()
+
+
+def test_adding_a_gif_and_a_video(adding, prompts, make_image, wait_until) -> None:
+    import shutil
+
+    window, downloads = adding
+    prompts.files_to_add = [
+        make_image(downloads / "loop.gif", frames=3),
+        Path(shutil.copy(MEDIA_FIXTURES / "vp9.webm", downloads / "clip.webm")),
+    ]
+
+    window.add_button.click()
+
+    gif, clip = card_named(window, "loop.gif"), card_named(window, "clip.webm")
+    assert gif.type_badge.text() == "GIF"
+    assert clip.type_badge.text() == "▶ VIDEO"
+    assert wait_until(lambda: not clip.thumbnail.pixmap().isNull())
+    window.select_wallpaper(clip.wallpaper)
+    assert not window.apply_button.isEnabled()
+    assert window.count_label.text() == "Added 2 wallpapers"
+
+
+def test_adding_never_applies_a_wallpaper(
+    adding, prompts, make_image, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.window as window_module
+
+    calls = []
+    monkeypatch.setattr(window_module, "apply_wallpaper", calls.append)
+    monkeypatch.setattr(window_module, "generate_theme", calls.append)
+    window, downloads = adding
+    prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
+
+    window.add_button.click()
+
+    assert calls == []
+
+
+def test_adding_keeps_search_selection_and_scroll(
+    adding, prompts, make_image, populated, qapp
+) -> None:
+    window, downloads = adding
+    db, _, _ = populated
+    for i in range(12):
+        db.add_wallpaper(make_image(downloads.parent / "more" / f"m{i:02}.png"))
+    window.reload_gallery()
+    window.resize(900, 600)
+    window.show()
+    qapp.processEvents()
+    window.search_input.setText("m")
+    selected = card_named(window, "m05.png").wallpaper
+    window.select_wallpaper(selected)
+    bar = window.scroll_area.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    position = bar.value()
+    assert position > 0
+    prompts.files_to_add = [make_image(downloads / "m99.png", color=(5, 5, 5))]
+
+    window.add_button.click()
+    qapp.processEvents()
+
+    assert window.search_input.text() == "m"
+    assert "m99.png" in visible_names(window)
+    assert window.selected_wallpaper.id == selected.id
+    assert card_named(window, "m05.png").property("selected") is True
+    assert bar.value() == position
+
+
+def test_duplicate_of_an_existing_wallpaper_is_reported(
+    adding, prompts, make_image
+) -> None:
+    window, downloads = adding
+    # Same content as the library's a.png (same default color).
+    prompts.files_to_add = [make_image(downloads / "copy-of-a.png")]
+
+    window.add_button.click()
+
+    (report,) = prompts.import_reports
+    ((path, existing),) = report.duplicates
+    assert (path.name, existing.filename) == ("copy-of-a.png", "a.png")
+    assert window.count_label.text() == "Nothing added"
+
+
+def test_duplicates_and_failures_are_reported(adding, prompts, make_image) -> None:
+    import shutil
+
+    window, downloads = adding
+    good = make_image(downloads / "good.png", color=(17, 160, 3))
+    twin = Path(shutil.copy(good, downloads / "twin.png"))
+    broken = downloads / "broken.jpg"
+    broken.write_bytes(b"nope")
+    prompts.files_to_add = [good, twin, broken]
+
+    window.add_button.click()
+
+    (report,) = prompts.import_reports
+    assert [w.filename for w in report.added] == ["good.png"]
+    assert [p.name for p, _ in report.duplicates] == ["twin.png"]
+    assert [p.name for p, _ in report.failed] == ["broken.jpg"]
+    assert window.count_label.text() == "Added 1 wallpaper"
+
+
+def test_nothing_added_is_said(adding, prompts) -> None:
+    window, downloads = adding
+    broken = downloads / "broken.jpg"
+    broken.write_bytes(b"nope")
+    prompts.files_to_add = [broken]
+
+    window.add_button.click()
+
+    assert window.count_label.text() == "Nothing added"
+    assert len(prompts.import_reports) == 1
+
+
+def test_adding_from_a_collection_joins_it(adding, prompts, make_image, populated) -> None:
+    window, downloads = adding
+    db, space, _ = populated
+    window.select_collection(space.id)
+    prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
+
+    window.add_button.click()
+
+    assert "new.png" in card_names(window)
+    assert "new.png" in [w.filename for w in db.list_wallpapers(space.id)]
+
+
+def test_adding_from_favorites_adds_no_favorite_and_no_collection(
+    adding, prompts, make_image, populated
+) -> None:
+    window, downloads = adding
+    db, space, nature = populated
+    window.select_favorites()
+    prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
+
+    window.add_button.click()
+
+    new = db.get_wallpaper_by_path(window.library_dir / "new.png")
+    assert not new.is_favorite
+    assert db.get_wallpaper_collections(new.id) == []
+    assert card_names(window) == []  # still the Favorites view
+    assert window.count_label.text() == "Added 1 wallpaper (see All wallpapers)"
+
+
+def test_adding_keeps_existing_favorites_and_collections(
+    adding, prompts, make_image, populated
+) -> None:
+    window, downloads = adding
+    db, space, nature = populated
+    a = card_named(window, "a.png").wallpaper
+    db.set_favorite(a.id, True)
+    before = {
+        w.id: (w.is_favorite, sorted(c.id for c in db.get_wallpaper_collections(w.id)))
+        for w in db.list_wallpapers()
+    }
+    prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
+
+    window.add_button.click()
+
+    after = {
+        w.id: (w.is_favorite, sorted(c.id for c in db.get_wallpaper_collections(w.id)))
+        for w in db.list_wallpapers()
+        if w.id in before
+    }
+    assert after == before
+
+
+def test_collection_deleted_before_import(adding, prompts, make_image, populated) -> None:
+    window, downloads = adding
+    db, space, _ = populated
+    window.select_collection(space.id)
+    db.delete_collection(space.id)
+    source = make_image(downloads / "new.png", color=(201, 7, 99))
+    prompts.files_to_add = [source]
+
+    window.add_button.click()
+
+    assert prompts.warnings == ["This collection no longer exists."]
+    assert db.get_wallpaper_by_path(window.library_dir / "new.png") is None
+    assert source.exists()
+
+
+def test_wait_cursor_is_always_restored(
+    adding, prompts, make_image, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.window as window_module
+
+    window, downloads = adding
+    prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(window_module, "import_files", explode)
+
+    with pytest.raises(RuntimeError):
+        window.add_wallpapers()
+
+    assert QApplication.overrideCursor() is None

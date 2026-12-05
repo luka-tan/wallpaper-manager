@@ -1,6 +1,5 @@
 import hashlib
 import logging
-import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -8,19 +7,20 @@ from pathlib import Path
 from PIL import Image
 
 from .config import (
-    WALLPAPER_DIR,
+    ANIMATED_FORMATS,
     MONITOR,
     WALLPAPER_MODE,
     SUPPORTED_FORMATS,
     THUMBNAIL_DIR,
     THUMBNAIL_SIZE,
+    VIDEO_FORMATS,
 )
+from .containers import ContainerError, check_video_container
 from .database import (
     LibraryDatabase,
     NotFoundError,
     Wallpaper,
     WallpaperType,
-    normalize_path,
 )
 from .trash import TrashedFile, move_to_trash, restore_from_trash
 
@@ -54,25 +54,56 @@ class InconsistentDeletionError(DeletionError):
 
 
 def classify_file(path: Path) -> WallpaperType:
-    """Return the wallpaper type of ``path`` or raise UnsupportedFileError."""
+    """Return the wallpaper type of ``path`` or raise UnsupportedFileError.
+
+    - Static images (SUPPORTED_FORMATS) are checked by Pillow: "image".
+    - GIF files must really be GIFs: "animated", even with a single frame
+      (the type says which program can display it, and hyprpaper cannot).
+    - Videos must have a container that matches their extension: "video".
+      Nothing is decoded here; whether the codec can actually be played is
+      only known when a thumbnail or preview is made.
+    """
 
     suffix = path.suffix.lower()
 
     if not suffix:
         raise UnsupportedFileError("no file extension")
 
-    if suffix not in SUPPORTED_FORMATS:
+    if suffix in VIDEO_FORMATS:
+        try:
+            check_video_container(path)
+        except ContainerError as error:
+            raise UnsupportedFileError(f"not a usable video: {error}") from error
+
+        return "video"
+
+    if suffix not in SUPPORTED_FORMATS and suffix not in ANIMATED_FORMATS:
         raise UnsupportedFileError(f"unsupported format ({suffix})")
 
     try:
         with Image.open(path) as image:
+            image_format = image.format
             image.verify()
     except Exception as error:  # Pillow raises many types for bad files.
         raise UnsupportedFileError(
             f"not a readable image ({type(error).__name__})"
         ) from error
 
+    if suffix in ANIMATED_FORMATS:
+        if image_format != "GIF":
+            raise UnsupportedFileError(
+                f"the content is {image_format}, not GIF"
+            )
+
+        return "animated"
+
     return "image"
+
+
+def can_apply(wallpaper: Wallpaper) -> bool:
+    """Whether hyprpaper can display this wallpaper (static images only)."""
+
+    return wallpaper.type == "image"
 
 
 def get_wallpapers(
@@ -91,70 +122,6 @@ def get_wallpapers(
         for wallpaper in db.list_wallpapers(collection_id, favorites_only)
         if wallpaper.exists
     ]
-
-
-def _unique_destination(directory: Path, filename: str) -> Path:
-    """Return a path in ``directory`` that does not exist yet."""
-
-    destination = directory / filename
-    stem, suffix = destination.stem, destination.suffix
-    counter = 1
-
-    while destination.exists():
-        destination = directory / f"{stem}_{counter}{suffix}"
-        counter += 1
-
-    return destination
-
-
-def import_wallpapers(
-    db: LibraryDatabase,
-    files: list[Path],
-    collection_id: int | None = None,
-    library_dir: Path = WALLPAPER_DIR,
-) -> list[Wallpaper]:
-    """Import image files into the library.
-
-    Files outside ``library_dir`` are copied into it (never overwriting an
-    existing file); files already inside it are registered in place. Each
-    imported wallpaper is added to ``collection_id`` when one is given.
-    Unsupported or unreadable files are skipped.
-    """
-
-    if collection_id is not None and db.get_collection(collection_id) is None:
-        raise NotFoundError(f"Collection {collection_id} does not exist.")
-
-    library_dir = normalize_path(library_dir)
-    library_dir.mkdir(parents=True, exist_ok=True)
-
-    imported = []
-
-    for source in files:
-        source = normalize_path(source)
-
-        if not source.is_file():
-            continue
-
-        try:
-            wallpaper_type = classify_file(source)
-        except UnsupportedFileError:
-            continue
-
-        if source.is_relative_to(library_dir):
-            destination = source
-        else:
-            destination = _unique_destination(library_dir, source.name)
-            shutil.copy2(source, destination)
-
-        with db.transaction():
-            wallpaper, _ = db.add_wallpaper(destination, wallpaper_type)
-
-            if collection_id is not None:
-                db.add_to_collection(wallpaper.id, collection_id)
-
-        imported.append(wallpaper)
-
-    return imported
 
 
 def delete_wallpaper_permanently(
@@ -243,7 +210,15 @@ def apply_wallpaper(path: Path) -> bool:
     if not path.is_file():
         raise FileNotFoundError(f"Wallpaper not found: {path}")
 
-    if path.suffix.lower() not in SUPPORTED_FORMATS:
+    suffix = path.suffix.lower()
+
+    if suffix in ANIMATED_FORMATS or suffix in VIDEO_FORMATS:
+        raise ValueError(
+            "Animated wallpapers and videos cannot be applied yet; "
+            "only static images are supported."
+        )
+
+    if suffix not in SUPPORTED_FORMATS:
         raise ValueError("Unsupported image format")
 
     command = [
@@ -276,32 +251,66 @@ def thumbnail_path_for(path: Path) -> Path:
     return THUMBNAIL_DIR / f"{identifier}.jpg"
 
 
-def remove_thumbnail(path: Path) -> None:
-    """Delete a cached thumbnail, if any. Failures are logged, not raised.
+def failure_marker_path(path: Path) -> Path:
+    """Where a definitive thumbnail failure is recorded (see media.py)."""
 
-    Needed after deleting a wallpaper: shutil.copy2() keeps the original
-    modification time, so a later file at the same path could look older
-    than the stale thumbnail, which would then be shown.
-    """
+    return thumbnail_path_for(path).with_suffix(".unsupported")
+
+
+def cached_thumbnail(path: Path) -> Path | None:
+    """Return the cached thumbnail if it is newer than the file, else None."""
+
+    thumbnail_path = thumbnail_path_for(path)
 
     try:
-        thumbnail_path_for(path).unlink(missing_ok=True)
-    except OSError as error:
-        logger.warning("Could not remove the thumbnail of %s: %s", path, error)
+        if thumbnail_path.stat().st_mtime >= path.stat().st_mtime:
+            return thumbnail_path
+    except OSError:
+        pass
+
+    return None
+
+
+def remove_thumbnail(path: Path) -> None:
+    """Delete a cached thumbnail and failure marker, if any.
+
+    Failures are logged, not raised. Needed after deleting a wallpaper:
+    shutil.copy2() keeps the original modification time, so a later file at
+    the same path could look older than the stale thumbnail, which would
+    then be shown.
+    """
+
+    for cached in (thumbnail_path_for(path), failure_marker_path(path)):
+        try:
+            cached.unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning(
+                "Could not remove the thumbnail file %s of %s: %s",
+                cached.name,
+                path,
+                error,
+            )
 
 
 def generate_thumbnail(path: Path) -> Path:
-    """Generate and cache a wallpaper thumbnail."""
+    """Generate and cache the thumbnail of an image or GIF.
+
+    For a GIF, Pillow only decodes the first frame. Videos are handled by
+    media.VideoThumbnailer, asynchronously.
+    """
 
     path = path.resolve()
+
+    if path.suffix.lower() in VIDEO_FORMATS:
+        raise ValueError("video thumbnails are made by VideoThumbnailer")
 
     THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 
     thumbnail_path = thumbnail_path_for(path)
 
-    if thumbnail_path.exists():
-        if thumbnail_path.stat().st_mtime >= path.stat().st_mtime:
-            return thumbnail_path
+    cached = cached_thumbnail(path)
+    if cached is not None:
+        return cached
 
     with Image.open(path) as image:
         image.thumbnail(THUMBNAIL_SIZE)

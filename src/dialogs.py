@@ -7,11 +7,13 @@ functions so their content can be tested without showing them.
 """
 
 from collections.abc import Iterable
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -23,7 +25,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .config import ANIMATED_FORMATS, SUPPORTED_FORMATS, VIDEO_FORMATS
 from .database import MAX_COLLECTION_NAME_LENGTH, Collection
+from .importer import ImportReport
 
 
 # --------------------------------------------------
@@ -246,6 +250,71 @@ def choose_collections(
         return None
 
     return dialog.selected_ids()
+
+
+# --------------------------------------------------
+# Adding wallpapers
+# --------------------------------------------------
+
+
+def _patterns(extensions: Iterable[str]) -> str:
+    # Lower and upper case: depending on the dialog (Qt's own or the desktop
+    # portal), matching may be case-sensitive.
+    ordered = sorted(extensions)
+    return " ".join(
+        [f"*{ext}" for ext in ordered] + [f"*{ext.upper()}" for ext in ordered]
+    )
+
+
+def wallpaper_file_filters() -> list[str]:
+    """File dialog filters, built from the formats in config.py."""
+
+    every = [*sorted(SUPPORTED_FORMATS), *sorted(ANIMATED_FORMATS), *sorted(VIDEO_FORMATS)]
+
+    return [
+        f"Wallpapers ({_patterns(every)})",
+        f"Images ({_patterns(SUPPORTED_FORMATS)})",
+        f"Animated GIF ({_patterns(ANIMATED_FORMATS)})",
+        f"Videos ({_patterns(VIDEO_FORMATS)})",
+        "All files (*)",
+    ]
+
+
+def choose_wallpaper_files(parent: QWidget | None) -> list[Path]:
+    """Ask for files to add. Returns an empty list if cancelled."""
+
+    filters = wallpaper_file_filters()
+    names, _ = QFileDialog.getOpenFileNames(
+        parent,
+        "Add wallpapers",
+        str(Path.home() / "Pictures"),
+        ";;".join(filters),
+        filters[0],
+    )
+    return [Path(name) for name in names]
+
+
+def describe_import(report: ImportReport) -> str:
+    """The text of the import summary (shown when something was skipped)."""
+
+    lines = [f"{len(report.added)} added."]
+
+    if report.duplicates:
+        lines += ["", f"Already in the library ({len(report.duplicates)}):"]
+        lines += [
+            f"  • {path.name} — same as {existing.filename}"
+            for path, existing in report.duplicates
+        ]
+
+    if report.failed:
+        lines += ["", f"Not added ({len(report.failed)}):"]
+        lines += [f"  • {path.name} — {reason}" for path, reason in report.failed]
+
+    return "\n".join(lines)
+
+
+def show_import_report(parent: QWidget | None, report: ImportReport) -> None:
+    QMessageBox.information(parent, "Add wallpapers", describe_import(report))
 
 
 # --------------------------------------------------

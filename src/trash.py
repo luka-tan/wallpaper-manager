@@ -98,7 +98,7 @@ def move_to_trash(path: Path) -> TrashedFile:
     return TrashedFile(path, trashed_path, info_path_for(trashed_path))
 
 
-def _move_without_overwriting(source: Path, destination: Path) -> None:
+def move_without_overwriting(source: Path, destination: Path) -> None:
     """Move a file, failing with FileExistsError if destination exists."""
 
     try:
@@ -137,7 +137,7 @@ def restore_from_trash(trashed: TrashedFile) -> None:
         )
 
     try:
-        _move_without_overwriting(trashed.trashed_path, trashed.original_path)
+        move_without_overwriting(trashed.trashed_path, trashed.original_path)
     except FileExistsError as error:
         raise TrashError(
             f"Cannot restore {trashed.original_path}: a file already exists "

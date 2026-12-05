@@ -42,13 +42,58 @@ def no_real_modal_dialogs(monkeypatch: pytest.MonkeyPatch) -> None:
     actions; never call show_*_menu() without stubbing the menu.
     """
 
-    from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
+    from PySide6.QtWidgets import QDialog, QFileDialog, QInputDialog, QMessageBox
 
     def refuse(self, *args):
         raise AssertionError(f"real modal dialog opened: {type(self).__name__}")
 
     for cls in (QDialog, QInputDialog, QMessageBox):
         monkeypatch.setattr(cls, "exec", refuse)
+
+    # Static helpers open native dialogs without going through exec().
+    def refuse_static(*args, **kwargs):
+        raise AssertionError("real file dialog or message box opened")
+
+    for name in ("getOpenFileName", "getOpenFileNames", "getExistingDirectory"):
+        monkeypatch.setattr(QFileDialog, name, refuse_static)
+    for name in ("information", "warning", "critical", "question"):
+        monkeypatch.setattr(QMessageBox, name, refuse_static)
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+type Waiter = Callable[..., bool]
+
+
+@pytest.fixture
+def wait_until(qapp) -> Waiter:
+    """Run the Qt event loop until ``predicate()`` is true or time runs out."""
+
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    def wait(predicate: Callable[[], bool], timeout_ms: int = 5000) -> bool:
+        if predicate():
+            return True
+
+        loop = QEventLoop()
+        deadline = QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        poll = QTimer()
+        poll.timeout.connect(lambda: predicate() and loop.quit())
+        deadline.start(timeout_ms)
+        poll.start(5)
+        loop.exec()
+        poll.stop()
+        deadline.stop()
+        return predicate()
+
+    return wait
 
 
 @pytest.fixture

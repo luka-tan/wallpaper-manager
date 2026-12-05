@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -177,3 +179,92 @@ def test_choose_collections_result(
     )
 
     assert dialogs.choose_collections(None, "a.png", make_collections(), {1}) == expected
+
+
+# --------------------------------------------------
+# Add wallpaper
+# --------------------------------------------------
+
+
+def test_file_filters_come_from_the_configuration() -> None:
+    from src.config import ANIMATED_FORMATS, SUPPORTED_FORMATS, VIDEO_FORMATS
+
+    filters = dialogs.wallpaper_file_filters()
+
+    assert [f.split(" (")[0] for f in filters] == [
+        "Wallpapers", "Images", "Animated GIF", "Videos", "All files",
+    ]
+    every = SUPPORTED_FORMATS | ANIMATED_FORMATS | VIDEO_FORMATS
+    for extension in every:
+        assert f"*{extension} " in filters[0] + " "
+        assert f"*{extension.upper()}" in filters[0]
+
+    def patterns(text: str) -> set[str]:
+        return set(text.split("(")[1].rstrip(")").split())
+
+    def expected(extensions) -> set[str]:
+        return {f"*{e}" for e in extensions} | {f"*{e.upper()}" for e in extensions}
+
+    assert patterns(filters[0]) == expected(every)
+    assert patterns(filters[1]) == expected(SUPPORTED_FORMATS)
+    assert patterns(filters[2]) == expected(ANIMATED_FORMATS)
+    assert patterns(filters[3]) == expected(VIDEO_FORMATS)
+    assert filters[4] == "All files (*)"
+
+
+def test_choose_wallpaper_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QFileDialog
+
+    calls = []
+
+    def fake(parent, title, directory, filters, selected):
+        calls.append((title, directory, filters.split(";;"), selected))
+        return [str(tmp_path / "a.png"), str(tmp_path / "b.mp4")], selected
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", fake)
+
+    assert dialogs.choose_wallpaper_files(None) == [tmp_path / "a.png", tmp_path / "b.mp4"]
+    ((title, directory, filters, selected),) = calls
+    assert title == "Add wallpapers"
+    assert directory.endswith("Pictures")
+    assert filters == dialogs.wallpaper_file_filters()
+    assert selected == filters[0]
+
+
+def test_cancelled_file_dialog_gives_no_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtWidgets import QFileDialog
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([], ""))
+
+    assert dialogs.choose_wallpaper_files(None) == []
+
+
+def test_import_summary_text(tmp_path: Path) -> None:
+    from src.database import Wallpaper
+    from src.importer import ImportReport
+
+    existing = Wallpaper(1, tmp_path / "a.png", "a.png", "image", "2026-11-24")
+    report = ImportReport(
+        added=[existing],
+        duplicates=[(tmp_path / "copy.png", existing)],
+        failed=[(tmp_path / "notes.txt", "unsupported format (.txt)")],
+    )
+
+    assert dialogs.describe_import(report) == (
+        "1 added.\n"
+        "\n"
+        "Already in the library (1):\n"
+        "  • copy.png — same as a.png\n"
+        "\n"
+        "Not added (1):\n"
+        "  • notes.txt — unsupported format (.txt)"
+    )
+
+
+def test_guard_refuses_real_file_dialogs() -> None:
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    with pytest.raises(AssertionError, match="real file dialog"):
+        QFileDialog.getOpenFileNames(None, "x")
+    with pytest.raises(AssertionError, match="real file dialog"):
+        QMessageBox.information(None, "x", "y")
