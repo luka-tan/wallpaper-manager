@@ -1531,11 +1531,12 @@ def test_apply_button_follows_wallpaper_type(media_window: WallpaperWindow) -> N
     window = media_window
 
     window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
-    assert not window.apply_button.isEnabled()
-    assert "cannot be applied yet" in window.apply_button.toolTip()
+    assert window.apply_button.isEnabled()
+    assert window.apply_button.toolTip() == ""
 
     window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
     assert not window.apply_button.isEnabled()
+    assert window.apply_button.toolTip() == "Videos cannot be applied yet."
 
     window.select_wallpaper(card_named(window, "still.png").wallpaper)
     assert window.apply_button.isEnabled()
@@ -1545,10 +1546,10 @@ def test_apply_button_follows_wallpaper_type(media_window: WallpaperWindow) -> N
     assert window.apply_button.toolTip() == ""
 
 
-def test_card_menu_disables_apply_for_gifs_and_videos(
+def test_card_menu_disables_apply_for_videos(
     media_window: WallpaperWindow,
 ) -> None:
-    for name, enabled in (("still.png", True), ("loop.gif", False), ("clip.mp4", False)):
+    for name, enabled in (("still.png", True), ("loop.gif", True), ("clip.mp4", False)):
         menu = media_window.build_card_menu(card_named(media_window, name).wallpaper)
         action = menu_action(menu, "Apply wallpaper")
 
@@ -1569,6 +1570,59 @@ def test_apply_selected_never_applies_a_video(
     media_window.apply_selected()
 
     assert calls == []
+
+
+def test_apply_selected_applies_a_gif_and_its_theme(
+    media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.window as window_module
+
+    calls = []
+    cursors = []
+
+    def fake_apply(path):
+        cursors.append(QApplication.overrideCursor() is not None)
+        calls.append(("apply", path.name))
+
+    monkeypatch.setattr(window_module, "apply_wallpaper", fake_apply)
+    monkeypatch.setattr(
+        window_module, "generate_theme", lambda path: calls.append(("theme", path.name))
+    )
+
+    media_window.select_wallpaper(card_named(media_window, "loop.gif").wallpaper)
+    media_window.apply_selected()
+
+    assert calls == [("apply", "loop.gif"), ("theme", "loop.gif")]
+    assert cursors == [True]  # busy cursor while awww works...
+    assert QApplication.overrideCursor() is None  # ...and restored after
+    assert media_window.apply_button.text() == "Applied!"
+
+
+def test_apply_error_restores_the_cursor_before_the_message(
+    media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.window as window_module
+    from src.wallpaper import MissingProgramError
+
+    def fail(path):
+        raise MissingProgramError("Animated wallpapers need awww")
+
+    shown = []
+    monkeypatch.setattr(window_module, "apply_wallpaper", fail)
+    monkeypatch.setattr(
+        window_module.QMessageBox,
+        "critical",
+        lambda parent, title, text: shown.append(
+            (title, text, QApplication.overrideCursor() is None)
+        ),
+    )
+    monkeypatch.setattr(window_module, "generate_theme", pytest.fail)
+
+    media_window.select_wallpaper(card_named(media_window, "loop.gif").wallpaper)
+    media_window.apply_selected()
+
+    assert shown == [("Wallpaper error", "Animated wallpapers need awww", True)]
+    assert media_window.apply_button.text() == "Apply wallpaper"
 
 
 def test_gif_preview_is_animated(media_window: WallpaperWindow) -> None:
@@ -1951,17 +2005,17 @@ def test_animated_webp_thumbnail_is_immediate_and_not_a_video(
     assert window.video_thumbnailer is None
 
 
-def test_animated_webp_cannot_be_applied_from_the_window(
+def test_animated_webp_can_be_applied_from_the_window(
     webp_library: LibraryDatabase, open_window
 ) -> None:
     window = open_window(webp_library)
 
     window.select_wallpaper(card_named(window, "anim.webp").wallpaper)
-    assert not window.apply_button.isEnabled()
-    assert "cannot be applied yet" in window.apply_button.toolTip()
+    assert window.apply_button.isEnabled()
+    assert window.apply_button.toolTip() == ""
 
     menu = window.build_card_menu(card_named(window, "anim.webp").wallpaper)
-    assert menu_action(menu, "Apply wallpaper").isEnabled() is False
+    assert menu_action(menu, "Apply wallpaper").isEnabled() is True
 
     window.select_wallpaper(card_named(window, "still.webp").wallpaper)
     assert window.apply_button.isEnabled()
@@ -2011,7 +2065,7 @@ def test_reclassified_webp_is_animated_after_the_sync(
     assert card.type_badge.text() == "WEBP"
     window.select_wallpaper(card.wallpaper)
     assert window.preview.movie.state() == QMovie.MovieState.Running
-    assert not window.apply_button.isEnabled()
+    assert window.apply_button.isEnabled()
 
 
 # --------------------------------------------------

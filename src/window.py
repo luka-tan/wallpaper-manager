@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable
+from contextlib import contextmanager
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QPixmap
@@ -64,8 +65,19 @@ WIDE_LAYOUT_MIN_WIDTH = 755
 MINIMUM_WINDOW_SIZE = (520, 300)
 
 APPLY_UNAVAILABLE_TIP = (
-    "Animated wallpapers and videos cannot be applied yet."
+    "Videos cannot be applied yet."
 )
+
+@contextmanager
+def wait_cursor():
+    """Show the busy cursor while a slow, blocking step runs."""
+
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        yield
+    finally:
+        QApplication.restoreOverrideCursor()
+
 
 def format_name(path) -> str:
     return path.suffix.upper().replace(".", "")
@@ -1702,13 +1714,16 @@ class WallpaperWindow(QWidget):
         if self.selected_wallpaper is None:
             return
 
-        # The button and menu entry are disabled for these; this is a
-        # second guard so an animation or video never reaches hyprpaper.
+        # The button and menu entry are disabled for videos; this is a
+        # second guard so a video is never applied.
         if not can_apply(self.selected_wallpaper):
             return
 
+        path = self.selected_wallpaper.path
+
         try:
-            apply_wallpaper(self.selected_wallpaper.path)
+            with wait_cursor():  # awww may take a few seconds
+                apply_wallpaper(path)
         except Exception as error:
             QMessageBox.critical(
             self,
@@ -1718,7 +1733,8 @@ class WallpaperWindow(QWidget):
             return
 
         try:
-            generate_theme(self.selected_wallpaper.path)
+            with wait_cursor():
+                generate_theme(path)
         except Exception as error:
             QMessageBox.warning(
             self,

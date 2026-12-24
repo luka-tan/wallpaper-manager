@@ -25,14 +25,18 @@ DATABASE_PATH = DATA_DIR / "library.db"
 
 THUMBNAIL_DIR = Path.home() / ".cache" / "wallpaper-manager" / "thumbnails"
 
+# Matugen reads one still image: for an animated wallpaper, its first frame is
+# written here. Kept with the library data, not in ~/.cache, because Matugen
+# templates can point at the image they were generated from ({{image}}).
+ANIMATION_FRAME_PATH = DATA_DIR / "animated-wallpaper-frame.png"
+
 THUMBNAIL_SIZE = (320, 200)
 
 MONITOR = "eDP-1"
 
 WALLPAPER_MODE = "cover"
 
-# Static images: the only files hyprpaper can display, so the only ones that
-# can be applied as a wallpaper for now. A WebP file can also be animated:
+# Static images, applied with hyprpaper. A WebP file can also be animated:
 # its content decides (wallpaper.detect_webp_type()), not its extension.
 SUPPORTED_FORMATS = {
     ".png",
@@ -42,8 +46,9 @@ SUPPORTED_FORMATS = {
     ".bmp",
 }
 
-# Animated images and videos are stored in the library and shown in the
-# gallery, but cannot be applied yet (that needs mpvpaper, Phase 5).
+# Animated images are applied with awww (Phase 5a). Videos are stored in the
+# library and shown in the gallery, but cannot be applied yet (mpvpaper,
+# Phase 5b).
 ANIMATED_FORMATS = {
     ".gif",
 }

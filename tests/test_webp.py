@@ -11,6 +11,7 @@ from src import wallpaper as wallpaper_module
 from src.database import LibraryDatabase
 from src.migration import sync_library
 from src.wallpaper import (
+    MissingProgramError,
     UnsupportedFileError,
     WebPReadError,
     apply_wallpaper,
@@ -241,12 +242,14 @@ def hyprctl_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 
 @pytest.mark.parametrize("name", ["anim.webp", "ANIM.WEBP"])
-def test_apply_refuses_animated_webp(
+def test_animated_webp_never_reaches_hyprpaper(
     tmp_path: Path, hyprctl_calls, name: str
 ) -> None:
+    # awww is "not installed" in tests (conftest); test_awww.py covers the
+    # path where it is.
     path = make_animated_webp(tmp_path / name)
 
-    with pytest.raises(ValueError, match="cannot be applied yet"):
+    with pytest.raises(MissingProgramError, match="need awww"):
         apply_wallpaper(path)
 
     assert hyprctl_calls == []

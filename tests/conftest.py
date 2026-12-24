@@ -60,6 +60,20 @@ def no_real_modal_dialogs(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(QMessageBox, name, refuse_static)
 
 
+@pytest.fixture(autouse=True)
+def no_real_awww(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Act as if awww were not installed, whatever this machine has.
+
+    Applying a still image stops awww when it is installed ("awww kill"):
+    a test must never stop the real desktop's animated wallpaper. Tests of
+    the awww path patch program_installed() and subprocess.run themselves.
+    """
+
+    from src import wallpaper
+
+    monkeypatch.setattr(wallpaper, "program_installed", lambda name: False)
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

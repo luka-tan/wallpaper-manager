@@ -11,6 +11,7 @@ from src import wallpaper as wallpaper_module
 from src.database import LibraryDatabase
 from src.migration import sync_library
 from src.wallpaper import (
+    MissingProgramError,
     UnsupportedFileError,
     apply_wallpaper,
     can_apply,
@@ -211,17 +212,25 @@ def hyprctl_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return calls
 
 
-@pytest.mark.parametrize("name", ["loop.gif", *VIDEOS])
-def test_apply_refuses_gifs_and_videos(
-    tmp_path: Path, make_image, hyprctl_calls, name: str
-) -> None:
-    if name.endswith(".gif"):
-        path = make_image(tmp_path / name, frames=2)
-    else:
-        path = shutil.copy(FIXTURES / name, tmp_path / name)
+@pytest.mark.parametrize("name", VIDEOS)
+def test_apply_refuses_videos(tmp_path: Path, hyprctl_calls, name: str) -> None:
+    path = shutil.copy(FIXTURES / name, tmp_path / name)
 
-    with pytest.raises(ValueError, match="cannot be applied yet"):
+    with pytest.raises(ValueError, match="Videos cannot be applied yet"):
         apply_wallpaper(Path(path))
+
+    assert hyprctl_calls == []
+
+
+def test_gif_never_reaches_hyprpaper(
+    tmp_path: Path, make_image, hyprctl_calls
+) -> None:
+    # awww is "not installed" in tests (conftest): the GIF is refused with a
+    # clear message instead of being sent to hyprpaper (see test_awww.py).
+    path = make_image(tmp_path / "loop.gif", frames=2)
+
+    with pytest.raises(MissingProgramError, match="need awww"):
+        apply_wallpaper(path)
 
     assert hyprctl_calls == []
 
@@ -243,7 +252,7 @@ def test_can_apply_depends_on_type(db: LibraryDatabase, tmp_path: Path) -> None:
     video, _ = db.add_wallpaper(tmp_path / "c.mp4", "video")
 
     assert can_apply(image)
-    assert not can_apply(gif)
+    assert can_apply(gif)
     assert not can_apply(video)
 
 

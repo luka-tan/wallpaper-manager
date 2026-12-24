@@ -1,6 +1,8 @@
 import hashlib
 import logging
+import shutil
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -29,6 +31,10 @@ logger = logging.getLogger(__name__)
 
 class UnsupportedFileError(ValueError):
     """A file that cannot be registered as a wallpaper."""
+
+
+class MissingProgramError(RuntimeError):
+    """A program needed to apply a wallpaper is not installed."""
 
 
 class WebPReadError(ValueError):
@@ -200,9 +206,10 @@ def classify_file(path: Path) -> WallpaperType:
 
 
 def can_apply(wallpaper: Wallpaper) -> bool:
-    """Whether hyprpaper can display this wallpaper (static images only)."""
+    """Whether this wallpaper can be applied: still images (hyprpaper) and
+    animations (awww). Videos cannot yet."""
 
-    return wallpaper.type == "image"
+    return wallpaper.type in ("image", "animated")
 
 
 def get_wallpapers(
@@ -302,7 +309,7 @@ def delete_wallpaper_permanently(
 
 
 def apply_wallpaper(path: Path) -> bool:
-    """Apply a wallpaper using Hyprpaper IPC."""
+    """Apply a wallpaper: hyprpaper for still images, awww for animations."""
 
     path = path.expanduser().resolve()
 
@@ -311,11 +318,15 @@ def apply_wallpaper(path: Path) -> bool:
 
     suffix = path.suffix.lower()
 
-    if suffix in ANIMATED_FORMATS or suffix in VIDEO_FORMATS:
+    if suffix in VIDEO_FORMATS:
         raise ValueError(
-            "Animated wallpapers and videos cannot be applied yet; "
-            "only static images are supported."
+            "Videos cannot be applied yet; "
+            "only images and animations are supported."
         )
+
+    if suffix in ANIMATED_FORMATS:
+        apply_animation(path)
+        return True
 
     if suffix not in SUPPORTED_FORMATS:
         raise ValueError("Unsupported image format")
@@ -328,10 +339,15 @@ def apply_wallpaper(path: Path) -> bool:
             raise ValueError(f"Cannot read this WebP file: {error}") from error
 
         if webp_type == "animated":
-            raise ValueError(
-                "Animated WebP files cannot be applied yet; "
-                "only static images are supported."
-            )
+            apply_animation(path)
+            return True
+
+    apply_still_image(path)
+    return True
+
+
+def apply_still_image(path: Path) -> None:
+    """Show a still image with hyprpaper, then close any awww animation."""
 
     command = [
         "hyprctl",
@@ -350,7 +366,106 @@ def apply_wallpaper(path: Path) -> bool:
     if result.returncode != 0:
         raise RuntimeError(result.stderr or result.stdout)
 
-    return True
+    # awww draws above hyprpaper: while its daemon runs, the image hyprpaper
+    # just received stays hidden behind the last animation. Stopping it
+    # afterwards (not before) means the screen never flashes an old wallpaper.
+    # "awww clear" would not do: it covers the screen with a plain colour.
+    stop_awww()
+
+
+# --------------------------------------------------
+# Animations (awww)
+# --------------------------------------------------
+
+# How long to wait for a freshly started awww-daemon to answer.
+AWWW_DAEMON_TIMEOUT = 5.0
+
+# awww decodes and caches every frame before it shows an animation: a long,
+# large GIF can take a while.
+AWWW_IMAGE_TIMEOUT = 120
+
+
+def program_installed(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def apply_animation(path: Path) -> None:
+    """Show an animated image (GIF, animated WebP) with awww."""
+
+    for program in ("awww", "awww-daemon"):
+        if not program_installed(program):
+            raise MissingProgramError(
+                "Animated wallpapers need awww, which is not installed.\n\n"
+                "Install the awww package, then try again."
+            )
+
+    start_awww_daemon()
+
+    result = subprocess.run(
+        ["awww", "img", "--outputs", MONITOR, "--resize", "crop", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=AWWW_IMAGE_TIMEOUT,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+
+
+def awww_daemon_running() -> bool:
+    result = subprocess.run(
+        ["awww", "query"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    return result.returncode == 0
+
+
+def start_awww_daemon() -> None:
+    """Start awww-daemon unless it already runs; wait until it answers."""
+
+    if awww_daemon_running():
+        return
+
+    # "setsid -f" starts the daemon in its own session, detached from this
+    # app: it keeps showing the wallpaper after the app is closed, and is
+    # never left behind as a zombie child. Its output must not be captured:
+    # the daemon would inherit the pipe and run() would wait for it forever.
+    subprocess.run(
+        ["setsid", "-f", "awww-daemon", "--quiet"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
+
+    deadline = time.monotonic() + AWWW_DAEMON_TIMEOUT
+
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        if awww_daemon_running():
+            return
+
+    raise RuntimeError(
+        "awww-daemon did not start.\n\n"
+        "Run awww-daemon in a terminal to see why."
+    )
+
+
+def stop_awww() -> None:
+    """Stop awww-daemon if awww is installed (nothing to do otherwise)."""
+
+    if not program_installed("awww"):
+        return
+
+    # Fails harmlessly when the daemon is not running.
+    subprocess.run(
+        ["awww", "kill"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
 
 
 def thumbnail_path_for(path: Path) -> Path:
