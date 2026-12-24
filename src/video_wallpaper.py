@@ -6,8 +6,10 @@ and the app then talks to it through mpv's JSON IPC socket:
 
 - to check that the video really plays (mpvpaper does not report errors);
 - to switch videos without restarting it ("loadfile"), so without a flash;
-- to stop *its own* mpvpaper ("quit"), never another one the user started;
-- to capture the frame Matugen reads ("screenshot-to-file").
+- to stop *its own* mpvpaper ("quit"), never another one the user started.
+
+(Matugen's frame is read from the file by ffmpeg, see matugen.py: mpv cannot
+capture a GPU-decoded frame from mpvpaper's surface.)
 
 Sound is off unless asked for. With sound, mpvpaper pauses the video, and so
 its sound, whenever a window is active ("-a ACTIVE"); without sound, it only
@@ -178,27 +180,3 @@ def apply_video(video: Path, sound: bool) -> None:
 
     # Switching sound mode: the new player shows first, then the old one goes.
     stop_player(socket_path(not sound))
-
-
-def capture_frame(destination: Path) -> Path:
-    """Save the frame the app's mpvpaper is showing (for Matugen)."""
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
-
-    for sound in (False, True):
-        path = socket_path(sound)
-        if not player_running(path):
-            continue
-        # A frame left by an earlier wallpaper must not pass for this one.
-        destination.unlink(missing_ok=True)
-        try:
-            mpv_command(path, "screenshot-to-file", str(destination), "video")
-        except OSError as error:
-            raise RuntimeError(
-                f"Could not capture a frame of the video: {error}"
-            ) from error
-        if not destination.is_file():
-            raise RuntimeError("Could not capture a frame of the video.")
-        return destination
-
-    raise RuntimeError("Could not capture a frame of the video: it is not playing.")

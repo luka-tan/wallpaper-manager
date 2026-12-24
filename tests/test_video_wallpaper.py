@@ -19,8 +19,8 @@ from PIL import Image
 from src import matugen as matugen_module
 from src import video_wallpaper
 from src import wallpaper as wallpaper_module
-from src.matugen import generate_theme
-from src.video_wallpaper import capture_frame, socket_path, stop_videos
+from src.matugen import generate_theme, theme_source
+from src.video_wallpaper import socket_path, stop_videos
 from src.wallpaper import MissingProgramError, apply_wallpaper
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
@@ -89,9 +89,6 @@ class FakeMpv:
             case ["loadfile", video, "replace"]:
                 self.current = video
                 return ok
-            case ["screenshot-to-file", destination, "video"]:
-                Image.new("RGB", (64, 40), (200, 0, 0)).save(destination)
-                return ok
             case ["quit"]:
                 return ok
 
@@ -120,7 +117,7 @@ class FakeSession:
             case ["mpvpaper", *_]:
                 self.launch_options.append(kwargs)
                 return self.launch(command, kwargs["stdout"])
-            case ["awww", "kill"] | ["hyprctl", *_] | ["matugen", *_]:
+            case ["awww", "kill"] | ["hyprctl", *_]:
                 return subprocess.CompletedProcess(command, 0, "", "")
 
         raise AssertionError(f"unexpected command: {command}")
@@ -354,8 +351,10 @@ def test_tests_never_reach_the_session_socket(mpv_runtime_dir: Path) -> None:
 
 
 # --------------------------------------------------
-# Matugen reads a frame captured by mpv
+# Matugen reads a frame that ffmpeg extracts from the file
 # --------------------------------------------------
+# Not a capture from mpvpaper: mpv cannot capture a frame decoded by the GPU
+# (VA-API) in mpvpaper's surface ("error running command"), the usual case.
 
 
 @pytest.fixture
@@ -365,36 +364,109 @@ def frame_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
-def test_matugen_receives_a_frame_of_the_playing_video(
-    tmp_path: Path, session: FakeSession, frame_path: Path
+class FakeFfmpeg:
+    """subprocess.run for ffmpeg and matugen, as seen from matugen.py."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.video_seconds = 10.0
+        self.error = ""
+
+    def run(self, command, **kwargs):
+        self.calls.append(command)
+
+        if command[0] == "matugen":
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        assert command[0] == "ffmpeg", command
+        if self.error:
+            return subprocess.CompletedProcess(command, 1, "", self.error + "\n")
+
+        # Seeking past the end gives no frame, and still exits with 0.
+        seconds = float(command[command.index("-ss") + 1])
+        if seconds < self.video_seconds:
+            Image.new("RGB", (64, 40), (200, 0, 0)).save(command[-1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+
+@pytest.fixture
+def ffmpeg(monkeypatch: pytest.MonkeyPatch, frame_path: Path) -> FakeFfmpeg:
+    fake = FakeFfmpeg()
+    monkeypatch.setattr(matugen_module.subprocess, "run", fake.run)
+    monkeypatch.setattr(matugen_module, "ffmpeg_installed", lambda: True)
+    return fake
+
+
+def ffmpeg_command(video: Path, seconds: int, destination: Path) -> list[str]:
+    return [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", str(seconds), "-i", str(video),
+        "-frames:v", "1", "-update", "1", str(destination),
+    ]
+
+
+def test_matugen_reads_a_frame_extracted_by_ffmpeg(
+    tmp_path: Path, ffmpeg: FakeFfmpeg, frame_path: Path
 ) -> None:
     video = copy_video(tmp_path)
-    apply_wallpaper(video)
 
-    assert generate_theme(video) is True
+    assert generate_theme(video) is True  # no player needed
 
-    assert ["screenshot-to-file", str(frame_path), "video"] in session.players[0].commands
-    assert session.calls[-1] == [
-        "matugen", "image", str(frame_path),
-        "--mode", "dark", "--source-color-index", "0", "--quiet",
+    assert ffmpeg.calls == [
+        ffmpeg_command(video, 1, frame_path),  # past a fade-in from black
+        ["matugen", "image", str(frame_path),
+         "--mode", "dark", "--source-color-index", "0", "--quiet"],
     ]
-    with Image.open(frame_path) as frame:
-        assert frame.size == (64, 40)
 
 
-def test_capture_replaces_an_older_frame(
-    tmp_path: Path, session: FakeSession, frame_path: Path
+def test_video_shorter_than_a_second_uses_its_first_frame(
+    tmp_path: Path, ffmpeg: FakeFfmpeg, frame_path: Path
+) -> None:
+    ffmpeg.video_seconds = 0.5
+    video = copy_video(tmp_path)
+
+    assert theme_source(video) == frame_path
+
+    assert ffmpeg.calls == [
+        ffmpeg_command(video, 1, frame_path),
+        ffmpeg_command(video, 0, frame_path),
+    ]
+
+
+def test_ffmpeg_error_is_reported_and_no_old_frame_passes_for_new(
+    tmp_path: Path, ffmpeg: FakeFfmpeg, frame_path: Path
 ) -> None:
     frame_path.parent.mkdir(parents=True)
     frame_path.write_bytes(b"frame of an earlier wallpaper")
-    apply_wallpaper(copy_video(tmp_path, as_name="sound.mp4"), sound=True)
+    ffmpeg.error = "Invalid data found when processing input"
 
-    assert capture_frame(frame_path) == frame_path
+    with pytest.raises(RuntimeError, match="Invalid data found"):
+        theme_source(copy_video(tmp_path))
+
+    assert not frame_path.exists()
+
+
+def test_missing_ffmpeg_is_reported(
+    tmp_path: Path, ffmpeg: FakeFfmpeg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(matugen_module, "ffmpeg_installed", lambda: False)
+
+    with pytest.raises(RuntimeError, match="needs ffmpeg"):
+        theme_source(copy_video(tmp_path))
+
+    assert ffmpeg.calls == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+@pytest.mark.parametrize("name", ["h264.mp4", "vp9.webm", "av1.mkv"])
+def test_real_ffmpeg_extracts_a_full_size_frame(
+    tmp_path: Path, frame_path: Path, name: str
+) -> None:
+    # Reads a test fixture and writes in tmp_path: nothing else is touched.
+    video = copy_video(tmp_path, name)
+
+    assert theme_source(video) == frame_path
 
     with Image.open(frame_path) as frame:
         assert frame.format == "PNG"
-
-
-def test_capture_without_a_playing_video_fails(frame_path: Path) -> None:
-    with pytest.raises(RuntimeError, match="it is not playing"):
-        capture_frame(frame_path)
+        assert frame.size == (128, 72)
