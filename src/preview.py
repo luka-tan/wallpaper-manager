@@ -207,6 +207,11 @@ class MediaPreview(QStackedWidget):
         self.movie_label.setMovie(movie)
         self.setCurrentWidget(self.movie_label)
         movie.start()
+
+        if self._hidden_in_shown_window():
+            movie.setPaused(True)  # resumed by showEvent()
+            self._paused_by_hide = True
+
         return size
 
     def show_video(self, path: Path) -> None:
@@ -238,11 +243,30 @@ class MediaPreview(QStackedWidget):
         self._path = path
         self._has_frame = False
         self.setCurrentWidget(self.video_widget)
+        player.setSource(QUrl.fromLocalFile(str(path)))
+
+        if self._hidden_in_shown_window():
+            # Selected while the preview is hidden (narrow window): the file
+            # is opened, but playback and its time limit wait for showEvent().
+            self._paused_by_hide = True
+            return
+
+        self._start_timeout()
+        player.play()
+
+    def _start_timeout(self) -> None:
         self._timer.start(
             VIDEO_START_TIMEOUT_MS if self._timeout_ms is None else self._timeout_ms
         )
-        player.setSource(QUrl.fromLocalFile(str(path)))
-        player.play()
+
+    def _hidden_in_shown_window(self) -> bool:
+        """Whether the window is on screen but the preview is not.
+
+        A preview that was never placed in a shown window (as in many tests)
+        plays normally.
+        """
+
+        return self.window().isVisible() and not self.isVisible()
 
     def stop(self) -> None:
         """Stop playback and release the file and the objects."""
@@ -277,6 +301,9 @@ class MediaPreview(QStackedWidget):
             self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         ):
             self._player.pause()
+            # A paused video decodes nothing: its start time limit must not
+            # run out while it is hidden.
+            self._timer.stop()
             self._paused_by_hide = True
         elif self._movie is not None and self._movie.state() == QMovie.MovieState.Running:
             self._movie.setPaused(True)
@@ -291,6 +318,8 @@ class MediaPreview(QStackedWidget):
         self._paused_by_hide = False
 
         if self._player is not None:
+            if not self._has_frame:
+                self._start_timeout()
             self._player.play()
         elif self._movie is not None:
             self._movie.setPaused(False)

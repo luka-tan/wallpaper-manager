@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QPoint, QRect, Qt
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from src import dialogs
 from src.database import Collection, LibraryDatabase, Wallpaper
-from src.window import WallpaperCard, WallpaperWindow
+from src.window import PanelScrollArea, WallpaperCard, WallpaperWindow
 
 
 @dataclass
@@ -1885,6 +1885,89 @@ def test_type_badges_are_not_truncated(
 
 
 # --------------------------------------------------
+# Animated WebP cards (Phase 4d, step 1)
+# --------------------------------------------------
+
+
+@pytest.fixture
+def webp_library(
+    db: LibraryDatabase,
+    tmp_path: Path,
+    make_image,
+    monkeypatch: pytest.MonkeyPatch,
+) -> LibraryDatabase:
+    """An animated WebP (lower and upper case), a still WebP and a GIF."""
+
+    from PIL import Image
+
+    from src import wallpaper as wallpaper_module
+    from src.wallpaper import classify_file
+
+    monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
+
+    frames = [Image.new("RGB", (64, 40), c) for c in ("red", "green", "blue")]
+    for name in ("anim.webp", "LOUD.WEBP"):
+        frames[0].save(tmp_path / name, save_all=True, append_images=frames[1:])
+    frames[0].save(tmp_path / "still.webp")
+    make_image(tmp_path / "loop.gif", frames=3)
+
+    for name in ("anim.webp", "LOUD.WEBP", "still.webp", "loop.gif"):
+        db.add_wallpaper(tmp_path / name, classify_file(tmp_path / name))
+
+    return db
+
+
+def test_type_badge_follows_the_animation_format(
+    webp_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(webp_library)
+    window.show()
+    QCoreApplication.processEvents()
+
+    def badge(name: str) -> tuple[bool, str]:
+        card = card_named(window, name)
+        return card.type_badge.isVisibleTo(card), card.type_badge.text()
+
+    assert badge("anim.webp") == (True, "WEBP")
+    assert badge("LOUD.WEBP") == (True, "WEBP")
+    assert badge("loop.gif") == (True, "GIF")
+    assert badge("still.webp")[0] is False
+
+    label = card_named(window, "anim.webp").type_badge
+    assert label.fontMetrics().horizontalAdvance("WEBP") <= label.contentsRect().width()
+
+
+def test_animated_webp_thumbnail_is_immediate_and_not_a_video(
+    webp_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(webp_library)
+
+    for name in ("anim.webp", "LOUD.WEBP"):
+        card = card_named(window, name)
+        assert has_picture(card)
+        assert card.needs_video_thumbnail is False
+
+    # The video thumbnailer (media.py) is never started for animations.
+    assert window.video_thumbnailer is None
+
+
+def test_animated_webp_cannot_be_applied_from_the_window(
+    webp_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(webp_library)
+
+    window.select_wallpaper(card_named(window, "anim.webp").wallpaper)
+    assert not window.apply_button.isEnabled()
+    assert "cannot be applied yet" in window.apply_button.toolTip()
+
+    menu = window.build_card_menu(card_named(window, "anim.webp").wallpaper)
+    assert menu_action(menu, "Apply wallpaper").isEnabled() is False
+
+    window.select_wallpaper(card_named(window, "still.webp").wallpaper)
+    assert window.apply_button.isEnabled()
+
+
+# --------------------------------------------------
 # Animated preview in the window (Phase 4c)
 # --------------------------------------------------
 
@@ -2163,6 +2246,8 @@ def test_adding_keeps_search_selection_and_scroll(
     window.show()
     qapp.processEvents()
     window.search_input.setText("m")
+    # Let the filtered grid's layout settle before measuring the scroll range.
+    qapp.processEvents()
     selected = card_named(window, "m05.png").wallpaper
     window.select_wallpaper(selected)
     bar = window.scroll_area.verticalScrollBar()
@@ -2311,3 +2396,569 @@ def test_wait_cursor_is_always_restored(
         window.add_wallpapers()
 
     assert QApplication.overrideCursor() is None
+
+
+# --------------------------------------------------
+# Layout at different window sizes (small Hyprland tiles)
+# --------------------------------------------------
+#
+# Tests run with a fallback font (the real one lives in the user's home), so
+# they check relations (no overlap, minimum heights, reachable widgets, grid
+# within its viewport), never exact text widths.
+
+
+@pytest.fixture
+def layout_library(db: LibraryDatabase, tmp_path: Path, make_image) -> LibraryDatabase:
+    """12 images, three collections (one with a long name), one favorite."""
+
+    ids = [
+        db.add_wallpaper(
+            make_image(tmp_path / f"wall-{i:02}.png", color=(20 * i, 100, 90)), "image"
+        )[0].id
+        for i in range(12)
+    ]
+    for name in ("Nature", "Space", "A rather long collection name"):
+        db.add_to_collection(ids[0], db.create_collection(name).id)
+    db.set_favorite(ids[0], True)
+
+    return db
+
+
+def settle() -> None:
+    for _ in range(5):
+        QCoreApplication.processEvents()
+
+
+def show_at(window: WallpaperWindow, width: int, height: int) -> None:
+    window.show()
+    window.resize(width, height)
+    settle()
+    window.select_wallpaper(window.cards[0].wallpaper)
+    settle()
+
+
+def force_size(window: WallpaperWindow, width: int, height: int) -> None:
+    """Simulate Hyprland imposing any size, even below the window's minimum.
+
+    Off screen, Qt itself enforces the minimum, so it is lifted here.
+    """
+
+    window.setMinimumSize(0, 0)
+    show_at(window, width, height)
+    assert (window.width(), window.height()) == (width, height)
+
+
+def panel_scroll(panel) -> PanelScrollArea:
+    scroll = panel.findChild(PanelScrollArea)
+    assert scroll is not None
+    return scroll
+
+
+def stacked_widgets(scroll: PanelScrollArea) -> list:
+    content = scroll.widget()
+    children = content.findChildren(
+        QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly
+    )
+    return sorted(
+        (w for w in children if w.isVisibleTo(content)), key=lambda w: w.y()
+    )
+
+
+def assert_panel_is_readable(scroll: PanelScrollArea) -> None:
+    """No overlap, nothing squeezed, nothing wider than the panel."""
+
+    content = scroll.widget()
+    viewport = scroll.viewport()
+    widgets = stacked_widgets(scroll)
+
+    assert content.width() <= viewport.width()
+
+    for above, below in zip(widgets, widgets[1:]):
+        assert above.geometry().bottom() < below.geometry().top(), (
+            f"{above.objectName() or type(above).__name__} overlaps "
+            f"{below.objectName() or type(below).__name__}"
+        )
+
+    for widget in widgets:
+        assert widget.geometry().right() < content.width()
+        if isinstance(widget, QPushButton):
+            assert widget.height() >= widget.minimumSizeHint().height()
+            shown = getattr(widget, "displayed_text", widget.text)()
+            assert shown.strip()
+        else:
+            assert widget.height() >= min(
+                widget.minimumSizeHint().height(), widget.fontMetrics().height()
+            )
+
+    # A scroll bar appears exactly when the content does not fit.
+    needs_scrolling = content.minimumSizeHint().height() > viewport.height()
+    assert scroll.verticalScrollBar().isVisible() is needs_scrolling
+
+
+def assert_reachable(scroll: PanelScrollArea, widget) -> None:
+    scroll.ensureWidgetVisible(widget, 0, 0)
+    settle()
+    top_left = widget.mapTo(scroll.viewport(), QPoint(0, 0))
+    inside = QRect(top_left, widget.size())
+    assert scroll.viewport().rect().contains(inside), widget
+
+
+def assert_grid_fits(window: WallpaperWindow) -> None:
+    viewport = window.scroll_area.viewport()
+    in_grid = [card for card in window.cards if window.grid.indexOf(card) >= 0]
+    columns = {window.grid.getItemPosition(window.grid.indexOf(c))[1] for c in in_grid}
+
+    assert not window.scroll_area.horizontalScrollBar().isVisible()
+    assert window.grid_widget.width() <= viewport.width()
+    assert window.grid_columns == window.columns_for_viewport()
+    assert len(columns) == min(window.grid_columns, len(in_grid))
+    for card in in_grid:
+        right = card.mapTo(viewport, QPoint(card.width(), 0)).x()
+        assert right <= viewport.width()
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "columns"),
+    [(1150, 720, 2), (1280, 720, 3), (1920, 1080, 6)],
+)
+def test_large_window_layout(
+    layout_library: LibraryDatabase, open_window, width: int, height: int, columns: int
+) -> None:
+    window = open_window(layout_library)
+    show_at(window, width, height)
+
+    # Same panel geometry as before the panels could scroll.
+    assert window.sidebar.geometry() == QRect(12, 12, 175, height - 24)
+    assert window.preview_panel.geometry() == QRect(width - 12 - 285, 12, 285, height - 24)
+
+    for panel in (window.sidebar, window.preview_panel):
+        scroll = panel_scroll(panel)
+        assert not scroll.verticalScrollBar().isVisible()
+        assert_panel_is_readable(scroll)
+
+    # Long names are still elided to the panel's width.
+    long_name = next(
+        b for b in window.collection_buttons.values() if "long" in b.text()
+    )
+    assert long_name.displayed_text().endswith("…")
+
+    assert window.grid_columns == columns
+    assert_grid_fits(window)
+
+    # The narrow-layout buttons are hidden and take no room.
+    assert not window.narrow_layout
+    assert not window.details_button.isVisible()
+    assert not window.back_button.isVisible()
+    first = stacked_widgets(panel_scroll(window.preview_panel))[0]
+    assert first.text() == "PREVIEW" and first.y() == 20
+    header_right = window.add_button.mapTo(window.gallery, QPoint(window.add_button.width(), 0))
+    search_right = window.search_input.mapTo(
+        window.gallery, QPoint(window.search_input.width(), 0)
+    )
+    assert header_right.x() == search_right.x()
+
+
+def test_short_tile_scrolls_the_panels_instead_of_overlapping(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    force_size(window, 950, 490)
+
+    sidebar = panel_scroll(window.sidebar)
+    preview = panel_scroll(window.preview_panel)
+
+    # The preview column (media, name, metadata, two buttons) needs more
+    # than 466 px: it scrolls.
+    assert preview.verticalScrollBar().isVisible()
+
+    for scroll in (sidebar, preview):
+        assert_panel_is_readable(scroll)
+
+    # The fixed-width media preview is never clipped by the scroll bar.
+    media = window.preview
+    right = media.mapTo(preview.viewport(), QPoint(media.width(), 0)).x()
+    assert right <= preview.viewport().width()
+
+    for button in (window.favorite_button, window.apply_button):
+        assert_reachable(preview, button)
+    for button in (
+        window.all_button,
+        window.favorites_button,
+        *window.collection_buttons.values(),
+        window.new_collection_button,
+    ):
+        assert_reachable(sidebar, button)
+
+    assert_grid_fits(window)
+
+
+def test_many_collections_scroll_in_the_sidebar(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    for index in range(25):
+        layout_library.create_collection(f"Collection {index:02}")
+
+    window = open_window(layout_library)
+    show_at(window, 1150, 720)
+
+    sidebar = panel_scroll(window.sidebar)
+    assert sidebar.verticalScrollBar().isVisible()
+    assert_panel_is_readable(sidebar)
+
+    for button in (*window.collection_buttons.values(), window.new_collection_button):
+        assert_reachable(sidebar, button)
+
+
+def test_panel_scroll_bar_comes_and_goes_with_the_height(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    preview = panel_scroll(window.preview_panel)
+    margins = QMargins(15, 20, 15, 15)  # as declared in build_preview()
+
+    force_size(window, 950, 490)
+    assert preview.verticalScrollBar().isVisible()
+    assert preview.widget().layout().contentsMargins().right() < margins.right()
+
+    show_at(window, 1150, 720)
+    assert not preview.verticalScrollBar().isVisible()
+    assert preview.widget().layout().contentsMargins() == margins
+    assert_panel_is_readable(preview)
+
+
+def test_columns_follow_the_viewport_when_shrinking_and_growing(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+
+    show_at(window, 1920, 1080)
+    assert window.grid_columns == 6
+    assert_grid_fits(window)
+
+    show_at(window, 950, 720)
+    assert window.grid_columns == 1
+    assert_grid_fits(window)
+
+    show_at(window, 1920, 1080)
+    assert window.grid_columns == 6
+    assert_grid_fits(window)
+
+
+def test_columns_follow_the_vertical_scroll_bar(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    # Without a scroll bar the viewport fits 3 columns; with one, only 2.
+    window = open_window(layout_library)
+    show_at(window, 1214, 720)
+
+    window.search_input.setText("wall-1")  # 2 cards: no scroll bar
+    settle()
+    assert not window.scroll_area.verticalScrollBar().isVisible()
+    assert window.grid_columns == 3
+    assert_grid_fits(window)
+
+    window.search_input.clear()  # 12 cards: the scroll bar appears
+    settle()
+    assert window.scroll_area.verticalScrollBar().isVisible()
+    assert window.grid_columns == 2
+    assert_grid_fits(window)
+
+
+def test_gallery_never_scrolls_horizontally(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+
+    assert (
+        window.scroll_area.horizontalScrollBarPolicy()
+        == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    )
+
+
+# --------------------------------------------------
+# Narrow window: the preview replaces the gallery on demand
+# --------------------------------------------------
+
+NARROW_SIZES = [(640, 480), (614, 312), (520, 300)]
+
+
+def assert_inside_window(window: WallpaperWindow, widget) -> None:
+    top_left = widget.mapTo(window, QPoint(0, 0))
+    assert window.rect().contains(QRect(top_left, widget.size())), widget
+
+
+def card_menu_texts(window: WallpaperWindow, card) -> list[str]:
+    return [a.text() for a in window.build_card_menu(card.wallpaper).actions()]
+
+
+def test_wide_layout_threshold(layout_library: LibraryDatabase, open_window) -> None:
+    from src.window import WIDE_LAYOUT_MIN_WIDTH
+
+    window = open_window(layout_library)
+
+    # At the threshold, the three panels and one card column still fit.
+    show_at(window, WIDE_LAYOUT_MIN_WIDTH, 600)
+    assert not window.narrow_layout
+    assert window.preview_panel.isVisible() and window.gallery.isVisible()
+    assert window.grid_columns == 1
+    assert_grid_fits(window)
+    assert_inside_window(window, window.preview_panel)
+
+    # One pixel less: the preview is hidden.
+    show_at(window, WIDE_LAYOUT_MIN_WIDTH - 1, 600)
+    assert window.narrow_layout
+    assert not window.preview_panel.isVisible()
+    assert window.details_button.isVisible()
+
+
+def test_minimum_size_is_520_by_300(layout_library: LibraryDatabase, open_window) -> None:
+    window = open_window(layout_library)
+    window.show()
+    window.resize(300, 200)
+    settle()
+
+    assert (window.width(), window.height()) == (520, 300)
+
+
+@pytest.mark.parametrize(("width", "height"), NARROW_SIZES)
+def test_narrow_window_shows_sidebar_and_gallery(
+    layout_library: LibraryDatabase, open_window, width: int, height: int
+) -> None:
+    window = open_window(layout_library)
+    show_at(window, width, height)  # within the minimum: no forcing needed
+
+    assert (window.width(), window.height()) == (width, height)
+    assert window.narrow_layout
+    assert not window.preview_panel.isVisible()
+    assert window.gallery.isVisible()
+    assert window.details_button.isVisible() and window.details_button.isEnabled()
+
+    for widget in (
+        window.sidebar,
+        window.gallery,
+        window.page_title,
+        window.add_button,
+        window.details_button,
+        window.search_input,
+        window.scroll_area,
+    ):
+        assert_inside_window(window, widget)
+
+    # Header buttons keep their text and do not overlap.
+    assert window.add_button.geometry().right() < window.details_button.geometry().left()
+    for button in (window.add_button, window.details_button):
+        assert button.width() >= button.minimumSizeHint().width()
+
+    sidebar = panel_scroll(window.sidebar)
+    assert_panel_is_readable(sidebar)
+    for button in (*window.collection_buttons.values(), window.new_collection_button):
+        assert_reachable(sidebar, button)
+
+    assert window.grid_columns == 1
+    assert_grid_fits(window)
+    # Every card can be scrolled to: its top and its bottom. Below about
+    # 340 px of height the grid's viewport is shorter than one card (165 px),
+    # so a card is never seen whole there, but no part is out of reach.
+    bar = window.scroll_area.verticalScrollBar()
+    viewport_height = window.scroll_area.viewport().height()
+    for card in window.cards:
+        assert card.y() >= 0
+        assert card.y() + card.height() <= bar.maximum() + viewport_height
+
+    # Every action of the hidden preview stays in the card's menu.
+    texts = card_menu_texts(window, window.cards[0])
+    assert "Apply wallpaper" in texts
+    assert any("favorites" in t for t in texts)
+
+
+@pytest.mark.parametrize(("width", "height"), NARROW_SIZES)
+def test_details_replaces_the_gallery_with_the_preview(
+    layout_library: LibraryDatabase, open_window, width: int, height: int
+) -> None:
+    window = open_window(layout_library)
+    show_at(window, width, height)
+    selected = window.selected_wallpaper
+
+    window.details_button.click()
+    settle()
+
+    assert window.showing_details
+    assert not window.gallery.isVisible()
+    assert window.preview_panel.isVisible()
+    assert window.back_button.isVisible()
+    assert not window.details_button.isVisible()
+    assert_inside_window(window, window.preview_panel)
+
+    # The preview takes the gallery's place, right after the sidebar.
+    assert window.sidebar.geometry() == QRect(12, 12, 175, height - 24)
+    assert window.preview_panel.geometry() == QRect(12 + 175 + 12, 12, 285, height - 24)
+
+    preview = panel_scroll(window.preview_panel)
+    assert_panel_is_readable(preview)
+    for button in (window.back_button, window.favorite_button, window.apply_button):
+        assert_reachable(preview, button)
+    assert window.preview_name.text() == selected.filename
+
+    window.back_button.click()
+    settle()
+
+    assert not window.showing_details
+    assert window.gallery.isVisible() and not window.preview_panel.isVisible()
+    assert window.selected_wallpaper.id == selected.id
+    assert card_named(window, selected.filename).property("selected") is True
+
+
+def test_details_needs_a_selection(layout_library: LibraryDatabase, open_window) -> None:
+    window = open_window(layout_library)
+    window.show()
+    window.resize(640, 480)
+    settle()
+
+    assert not window.details_button.isEnabled()
+    window.show_details()
+    assert not window.showing_details
+
+    window.select_wallpaper(window.cards[0].wallpaper)
+    assert window.details_button.isEnabled()
+
+
+def test_switching_view_leaves_the_details(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    show_at(window, 640, 480)
+    window.details_button.click()
+    settle()
+
+    window.favorites_button.click()
+    settle()
+
+    assert not window.showing_details
+    assert window.gallery.isVisible()
+    assert not window.details_button.isEnabled()
+
+
+def test_widening_the_window_shows_both_panels_again(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    show_at(window, 640, 480)
+    window.details_button.click()
+    settle()
+
+    show_at(window, 1150, 720)
+
+    assert not window.narrow_layout and not window.showing_details
+    assert window.gallery.isVisible() and window.preview_panel.isVisible()
+    assert not window.back_button.isVisible()
+    assert not window.details_button.isVisible()
+    assert window.sidebar.geometry() == QRect(12, 12, 175, 720 - 24)
+    assert window.preview_panel.geometry() == QRect(1150 - 12 - 285, 12, 285, 720 - 24)
+
+
+# Playback follows the preview's visibility --------------------------------
+
+
+def resize_to(window: WallpaperWindow, width: int, height: int) -> None:
+    """Resize without changing the selection (unlike show_at())."""
+
+    window.resize(width, height)
+    settle()
+
+
+@pytest.fixture
+def narrow_media_library(
+    layout_library: LibraryDatabase,
+    tmp_path: Path,
+    make_image,
+    monkeypatch: pytest.MonkeyPatch,
+) -> LibraryDatabase:
+    import shutil
+
+    from src import wallpaper as wallpaper_module
+
+    monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
+    layout_library.add_wallpaper(make_image(tmp_path / "loop.gif", frames=3), "animated")
+    shutil.copy(MEDIA_FIXTURES / "h264.mp4", tmp_path / "clip.mp4")
+    layout_library.add_wallpaper(tmp_path / "clip.mp4", "video")
+    return layout_library
+
+
+def movie_running(window: WallpaperWindow) -> bool:
+    from PySide6.QtGui import QMovie
+
+    movie = window.preview.movie
+    return movie is not None and movie.state() == QMovie.MovieState.Running
+
+
+def video_playing(window: WallpaperWindow) -> bool:
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    player = window.preview.player
+    return (
+        player is not None
+        and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+    )
+
+
+def test_gif_pauses_when_the_window_becomes_narrow(
+    narrow_media_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(narrow_media_library)
+    show_at(window, 1150, 720)
+    window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
+    settle()
+    assert movie_running(window)
+
+    resize_to(window, 640, 480)
+    assert not movie_running(window)
+    assert window.preview.movie is not None  # paused, not stopped
+
+    resize_to(window, 1150, 720)
+    assert movie_running(window)
+
+
+def test_gif_selected_while_hidden_waits_for_details(
+    narrow_media_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(narrow_media_library)
+    show_at(window, 640, 480)
+
+    window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
+    settle()
+    assert window.preview.movie is not None
+    assert not movie_running(window)
+
+    window.details_button.click()
+    settle()
+    assert movie_running(window)
+
+    window.back_button.click()
+    settle()
+    assert not movie_running(window)
+
+
+def test_video_selected_while_hidden_plays_only_in_details(
+    narrow_media_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(narrow_media_library)
+    window.preview._timeout_ms = 300  # a short start time limit
+    show_at(window, 640, 480)
+
+    window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
+    # Longer than the time limit: a hidden video must not time out.
+    assert not wait_until(lambda: window.preview.player is None, timeout_ms=600)
+    assert window.preview.player is not None
+    assert not video_playing(window)
+    assert not window.preview.is_playing_video
+
+    window.details_button.click()
+    assert wait_until(lambda: window.preview.is_playing_video)
+    assert window.resolution_label.text() != "Resolution —"
+
+    window.back_button.click()
+    settle()
+    assert not video_playing(window)
+
+    window.details_button.click()
+    assert wait_until(lambda: video_playing(window))

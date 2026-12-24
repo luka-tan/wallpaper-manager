@@ -31,6 +31,10 @@ class UnsupportedFileError(ValueError):
     """A file that cannot be registered as a wallpaper."""
 
 
+class WebPReadError(ValueError):
+    """A WebP file whose type (still or animated) could not be read."""
+
+
 class DeletionError(Exception):
     """A permanent deletion failed; the library and the file are unchanged."""
 
@@ -53,10 +57,85 @@ class InconsistentDeletionError(DeletionError):
         )
 
 
+# A WebP file starts with a 12-byte RIFF header ("RIFF", size, "WEBP"), then
+# its first chunk: a 4-byte type and a 4-byte size. Only the extended format
+# (first chunk "VP8X") can hold an animation; the first byte of its data is a
+# set of flags, and 0x02 means "animated". The simple formats ("VP8 " lossy,
+# "VP8L" lossless) are always still images.
+WEBP_HEADER_SIZE = 21  # 12 (RIFF header) + 8 (chunk header) + 1 (flags)
+WEBP_ANIMATION_FLAG = 0x02
+
+
+def webp_animation_flag(path: Path) -> bool | None:
+    """Whether a WebP file's header announces an animation.
+
+    Reads only the first 21 bytes. Returns None when the content is not a
+    WebP file at all (Pillow then decides what it is). Raises WebPReadError
+    for a WebP header cut short, and OSError if the file cannot be read.
+    """
+
+    with path.open("rb") as file:
+        header = file.read(WEBP_HEADER_SIZE)
+
+    if header[:4] != b"RIFF":
+        return None
+
+    if len(header) < 16:
+        raise WebPReadError("truncated WebP header")
+
+    if header[8:12] != b"WEBP":
+        return None
+
+    if header[12:16] != b"VP8X":
+        return False
+
+    if len(header) < WEBP_HEADER_SIZE:
+        raise WebPReadError("truncated WebP header")
+
+    return bool(header[20] & WEBP_ANIMATION_FLAG)
+
+
+def detect_webp_type(path: Path) -> WallpaperType:
+    """Return "animated" or "image" for a WebP file, or raise WebPReadError.
+
+    Pillow 13 reads the whole file when it opens a WebP, so a still WebP is
+    never opened. Pillow is used for:
+
+    - a header that announces an animation, to count its frames: an
+      animation with a single frame is a still image (hyprpaper can show it);
+    - content that is not WebP at all, which must still be a readable
+      image (a PNG renamed to .webp stays a still image, as before Phase 4d;
+      arbitrary bytes are an error, so no type is guessed for them).
+    """
+
+    try:
+        flag = webp_animation_flag(path)
+
+        if flag is False:
+            return "image"
+
+        with Image.open(path) as image:
+            if image.format != "WEBP":
+                image.verify()
+                return "image"
+
+            frames = image.n_frames
+    except WebPReadError:
+        raise
+    except Exception as error:  # OSError, and Pillow raises many types.
+        raise WebPReadError(
+            f"unreadable WebP ({type(error).__name__})"
+        ) from error
+
+    return "animated" if frames > 1 else "image"
+
+
 def classify_file(path: Path) -> WallpaperType:
     """Return the wallpaper type of ``path`` or raise UnsupportedFileError.
 
     - Static images (SUPPORTED_FORMATS) are checked by Pillow: "image".
+    - WebP files depend on their content: "animated" when they hold more
+      than one frame, "image" otherwise (see detect_webp_type()).
     - GIF files must really be GIFs: "animated", even with a single frame
       (the type says which program can display it, and hyprpaper cannot).
     - Videos must have a container that matches their extension: "video".
@@ -80,9 +159,29 @@ def classify_file(path: Path) -> WallpaperType:
     if suffix not in SUPPORTED_FORMATS and suffix not in ANIMATED_FORMATS:
         raise UnsupportedFileError(f"unsupported format ({suffix})")
 
+    # Frames are only counted when the header announces an animation (the
+    # same rule as detect_webp_type(), without opening the file twice).
+    animation_announced = False
+
+    if suffix == ".webp":
+        try:
+            animation_announced = webp_animation_flag(path) is True
+        except WebPReadError as error:
+            raise UnsupportedFileError(f"not a readable image ({error})") from error
+        except OSError as error:
+            raise UnsupportedFileError(
+                f"not a readable image ({type(error).__name__})"
+            ) from error
+
     try:
         with Image.open(path) as image:
             image_format = image.format
+            # Counted before verify(), which leaves the image unusable.
+            frames = (
+                image.n_frames
+                if animation_announced and image_format == "WEBP"
+                else 1
+            )
             image.verify()
     except Exception as error:  # Pillow raises many types for bad files.
         raise UnsupportedFileError(
@@ -97,7 +196,7 @@ def classify_file(path: Path) -> WallpaperType:
 
         return "animated"
 
-    return "image"
+    return "animated" if frames > 1 else "image"
 
 
 def can_apply(wallpaper: Wallpaper) -> bool:
@@ -220,6 +319,19 @@ def apply_wallpaper(path: Path) -> bool:
 
     if suffix not in SUPPORTED_FORMATS:
         raise ValueError("Unsupported image format")
+
+    # The extension does not say whether a WebP is animated; the content does.
+    if suffix == ".webp":
+        try:
+            webp_type = detect_webp_type(path)
+        except WebPReadError as error:
+            raise ValueError(f"Cannot read this WebP file: {error}") from error
+
+        if webp_type == "animated":
+            raise ValueError(
+                "Animated WebP files cannot be applied yet; "
+                "only static images are supported."
+            )
 
     command = [
         "hyprctl",

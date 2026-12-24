@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QFileDialog,
+    QSizePolicy,
+    QSpacerItem,
     QStyle,
     QStyleOptionButton,
 )
@@ -50,15 +52,35 @@ logger = logging.getLogger(__name__)
 
 FEEDBACK_DURATION_MS = 3000
 
+# Below this width the sidebar, the gallery (one 220-px card column) and the
+# preview panel no longer fit side by side:
+#   window margins 2 × 12 + spacings 2 × 12 + sidebar 175 + preview 285
+#   + gallery margins 2 × 8 + grid margins 2 × 2 + card 220 + scroll bar 7.
+# The preview is then hidden; "Details" shows it in place of the gallery.
+WIDE_LAYOUT_MIN_WIDTH = 755
+
+# The smallest size the layout is designed for (sidebar 175 + one card
+# column + margins). Hyprland can still impose less; then Qt cuts the edges.
+MINIMUM_WINDOW_SIZE = (520, 300)
+
 APPLY_UNAVAILABLE_TIP = (
     "Animated wallpapers and videos cannot be applied yet."
 )
 
-TYPE_BADGES = {"animated": "GIF", "video": "▶ VIDEO"}
-
-
 def format_name(path) -> str:
     return path.suffix.upper().replace(".", "")
+
+
+def type_badge_text(wallpaper: Wallpaper) -> str:
+    """The card's type badge: "GIF" or "WEBP" for animations, "" for images."""
+
+    if wallpaper.type == "video":
+        return "▶ VIDEO"
+
+    if wallpaper.type == "animated":
+        return format_name(wallpaper.path)
+
+    return ""
 
 
 def format_duration(milliseconds: int) -> str:
@@ -211,15 +233,16 @@ class WallpaperCard(QFrame):
         self.favorite_badge.setToolTip("Favorite")
         self.favorite_badge.setVisible(wallpaper.is_favorite)
 
-        # Type badge: top-left corner, only for GIFs and videos. A layout
-        # sizes it, because its final size depends on the window's style
-        # sheet, which only applies once the card is in the window.
-        self.type_badge = QLabel(TYPE_BADGES.get(wallpaper.type, ""))
+        # Type badge: top-left corner, only for animations and videos. A
+        # layout sizes it, because its final size depends on the window's
+        # style sheet, which only applies once the card is in the window.
+        badge_text = type_badge_text(wallpaper)
+        self.type_badge = QLabel(badge_text)
         self.type_badge.setObjectName("TypeBadge")
         self.type_badge.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents
         )
-        self.type_badge.setVisible(wallpaper.type in TYPE_BADGES)
+        self.type_badge.setVisible(bool(badge_text))
         badge_layout = QHBoxLayout(self.thumbnail)
         badge_layout.setContentsMargins(6, 6, 6, 6)
         badge_layout.addWidget(
@@ -335,6 +358,61 @@ class WallpaperCard(QFrame):
         self.menu_requested.emit(self.wallpaper, event.globalPos())
 
 
+class PanelScrollArea(QScrollArea):
+    """Vertical scrolling for a fixed-width side panel (sidebar, preview).
+
+    When the panel is tall enough, nothing changes: no scroll bar, same
+    margins. When it is too short (Hyprland can impose a window size below
+    the minimum), the content scrolls instead of being squeezed until its
+    widgets overlap or lose their text. The scroll bar then takes its width
+    from the right margin, so the content keeps its width (the media
+    preview has a fixed width and must not be clipped).
+    """
+
+    def __init__(self, content: QWidget, margins: tuple[int, int, int, int]):
+        super().__init__()
+        self.setObjectName("PanelScroll")
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.viewport().setObjectName("PanelViewport")
+
+        content.setObjectName("PanelContent")
+        # An explicit minimum width replaces the content's minimum size hint
+        # (the full text width of its buttons), so the content always takes
+        # the viewport's width and long names are elided as before, instead
+        # of making the content wider than the panel.
+        content.setMinimumWidth(1)
+        self._margins = margins
+        content.layout().setContentsMargins(*margins)
+        self.setWidget(content)
+
+        self.verticalScrollBar().rangeChanged.connect(self._update_margins)
+
+    def _update_margins(self, minimum: int, maximum: int):
+        left, top, right, bottom = self._margins
+
+        if maximum > minimum:
+            right = max(0, right - self.verticalScrollBar().sizeHint().width())
+
+        self.widget().layout().setContentsMargins(left, top, right, bottom)
+
+
+def side_panel(name: str, width: int, content: QWidget, margins) -> QFrame:
+    """A styled fixed-width frame whose content scrolls vertically."""
+
+    frame = QFrame()
+    frame.setObjectName(name)
+    frame.setFixedWidth(width)
+
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    layout.addWidget(PanelScrollArea(content, margins))
+
+    return frame
+
+
 class WallpaperWindow(QWidget):
 
     def __init__(self, db: LibraryDatabase):
@@ -361,10 +439,16 @@ class WallpaperWindow(QWidget):
 
         self.setWindowTitle("Wallpaper Manager")
         self.resize(1150, 720)
-        self.setMinimumSize(850, 550)
+        self.setMinimumSize(*MINIMUM_WINDOW_SIZE)
+
+        # Narrow window (below WIDE_LAYOUT_MIN_WIDTH): the preview is hidden,
+        # and "Details" shows it in place of the gallery.
+        self.narrow_layout = False
+        self.showing_details = False
 
         self.build_ui()
         self.load_wallpapers()
+        self.update_layout_mode()
 
     # --------------------------------------------------
     # UI
@@ -376,12 +460,19 @@ class WallpaperWindow(QWidget):
         main_layout.setSpacing(12)
 
         sidebar = self.build_sidebar()
-        gallery = self.build_gallery()
+        self.gallery = self.build_gallery()
         preview = self.build_preview()
 
         main_layout.addWidget(sidebar)
-        main_layout.addWidget(gallery, 1)
+        main_layout.addWidget(self.gallery, 1)
         main_layout.addWidget(preview)
+
+        # Takes the gallery's room while "Details" hides it, so the panels
+        # stay on the left; zero-sized (and so without spacing) otherwise.
+        self.details_filler = QSpacerItem(
+            0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum
+        )
+        main_layout.addItem(self.details_filler)
 
         self.setStyleSheet("""
             QWidget {
@@ -682,6 +773,38 @@ class WallpaperWindow(QWidget):
             QScrollBar::sub-line:vertical {
                 height: 0px;
             }
+
+            /* The gallery never scrolls horizontally; any other horizontal
+               scroll bar matches the vertical ones. */
+            QScrollBar:horizontal {
+                background: transparent;
+                height: 7px;
+                margin: 2px;
+            }
+
+            QScrollBar::handle:horizontal {
+                background: #405456;
+                border-radius: 3px;
+                min-width: 30px;
+            }
+
+            QScrollBar::handle:horizontal:hover {
+                background: #668f93;
+            }
+
+            QScrollBar::add-line:horizontal,
+            QScrollBar::sub-line:horizontal {
+                width: 0px;
+            }
+
+            /* Side panels scroll vertically when the window is too short;
+               their frame keeps its background and border. */
+            QScrollArea#PanelScroll,
+            QWidget#PanelViewport,
+            QWidget#PanelContent {
+                background: transparent;
+                border: none;
+            }
         """)
 
     # --------------------------------------------------
@@ -689,12 +812,9 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def build_sidebar(self):
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(175)
+        content = QWidget()
 
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(15, 20, 15, 15)
+        layout = QVBoxLayout(content)
         layout.setSpacing(10)
 
         title = QLabel("WALLPAPER\nMANAGER")
@@ -742,7 +862,8 @@ class WallpaperWindow(QWidget):
 
         self.refresh_collections()
 
-        return sidebar
+        self.sidebar = side_panel("Sidebar", 175, content, (15, 20, 15, 15))
+        return self.sidebar
 
     def refresh_collections(self):
         while self.collection_layout.count():
@@ -996,6 +1117,15 @@ class WallpaperWindow(QWidget):
         self.add_button.clicked.connect(self.add_wallpapers)
         header.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        # Only in a narrow window, where the preview panel is hidden.
+        self.details_button = QPushButton("Details")
+        self.details_button.setObjectName("AddButton")
+        self.details_button.setToolTip("Show the selected wallpaper's preview")
+        self.details_button.setEnabled(False)
+        self.details_button.setVisible(False)
+        self.details_button.clicked.connect(self.show_details)
+        header.addWidget(self.details_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
         layout.addLayout(header)
 
         # Search
@@ -1008,6 +1138,16 @@ class WallpaperWindow(QWidget):
         # Scroll area
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
+        # The grid always fits the width (update_grid() picks the number of
+        # columns), so only vertical scrolling is needed.
+        self.scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        # Columns follow the viewport's own size: when the window's
+        # resizeEvent runs, the viewport has not been resized yet, and a
+        # vertical scroll bar appearing also narrows it.
+        self.grid_columns = 0
+        self.scroll_area.viewport().installEventFilter(self)
 
         self.grid_widget = QWidget()
 
@@ -1030,13 +1170,16 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def build_preview(self):
-        preview = QFrame()
-        preview.setObjectName("Preview")
-        preview.setFixedWidth(285)
+        content = QWidget()
 
-        layout = QVBoxLayout(preview)
-        layout.setContentsMargins(15, 20, 15, 15)
+        layout = QVBoxLayout(content)
         layout.setSpacing(12)
+
+        # Only while the preview replaces the gallery (narrow window).
+        self.back_button = QPushButton("←  Back to gallery")
+        self.back_button.setObjectName("NavigationButton")
+        self.back_button.setVisible(False)
+        self.back_button.clicked.connect(self.show_gallery)
 
         title = QLabel("PREVIEW")
         title.setObjectName("SectionLabel")
@@ -1076,6 +1219,7 @@ class WallpaperWindow(QWidget):
         self.apply_button.setEnabled(False)
         self.apply_button.clicked.connect(self.apply_selected)
 
+        layout.addWidget(self.back_button)
         layout.addWidget(title)
         layout.addWidget(self.preview)
         layout.addWidget(self.preview_name)
@@ -1089,7 +1233,8 @@ class WallpaperWindow(QWidget):
         layout.addWidget(self.favorite_button)
         layout.addWidget(self.apply_button)
 
-        return preview
+        self.preview_panel = side_panel("Preview", 285, content, (15, 20, 15, 15))
+        return self.preview_panel
 
     # --------------------------------------------------
     # Wallpaper loading
@@ -1314,9 +1459,8 @@ class WallpaperWindow(QWidget):
             if card.property("matches_search") is not False
         ]
 
-        # Calculate number of columns
-        available_width = self.scroll_area.viewport().width()
-        columns = max(1, (available_width + 14) // 234)
+        columns = self.columns_for_viewport()
+        self.grid_columns = columns
 
         for index, card in enumerate(visible_cards):
             row = index // columns
@@ -1325,6 +1469,11 @@ class WallpaperWindow(QWidget):
             self.grid.addWidget(card, row, column)
             card.show()
 
+    def columns_for_viewport(self) -> int:
+        """How many 220-px cards (14-px spacing) fit in the grid's viewport."""
+
+        return max(1, (self.scroll_area.viewport().width() + 14) // 234)
+
     # --------------------------------------------------
     # Resize
     # --------------------------------------------------
@@ -1332,8 +1481,63 @@ class WallpaperWindow(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
 
-        if hasattr(self, "scroll_area"):
+        if hasattr(self, "preview_panel"):  # the UI is built
+            self.update_layout_mode()
+
+    def update_layout_mode(self):
+        """Show the panels that fit the window's width.
+
+        Wide: sidebar, gallery and preview side by side (unchanged layout).
+        Narrow: sidebar and gallery, with a "Details" button; or, after
+        "Details", sidebar and preview, with a "Back to gallery" button.
+        Hiding the preview pauses a GIF or video (MediaPreview.hideEvent);
+        showing it again resumes playback.
+        """
+
+        self.narrow_layout = self.width() < WIDE_LAYOUT_MIN_WIDTH
+
+        if not self.narrow_layout:
+            self.showing_details = False
+
+        details = self.narrow_layout and self.showing_details
+
+        self.details_filler.changeSize(
+            0,
+            0,
+            QSizePolicy.Policy.Expanding if details else QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Minimum,
+        )
+        self.layout().invalidate()
+
+        self.gallery.setVisible(not details)
+        self.preview_panel.setVisible(not self.narrow_layout or details)
+        self.details_button.setVisible(self.narrow_layout and not details)
+        self.back_button.setVisible(details)
+
+    def show_details(self):
+        """Narrow window: show the preview in place of the gallery."""
+
+        if self.selected_wallpaper is None:
+            return
+
+        self.showing_details = True
+        self.update_layout_mode()
+
+    def show_gallery(self):
+        """Narrow window: back from the preview to the gallery."""
+
+        self.showing_details = False
+        self.update_layout_mode()
+
+    def eventFilter(self, watched, event):
+        if (
+            event.type() == QEvent.Type.Resize
+            and watched is self.scroll_area.viewport()
+            and self.columns_for_viewport() != self.grid_columns
+        ):
             self.update_grid()
+
+        return super().eventFilter(watched, event)
 
     # --------------------------------------------------
     # Search
@@ -1370,6 +1574,11 @@ class WallpaperWindow(QWidget):
         self.apply_button.setEnabled(False)
         self.apply_button.setToolTip("")
         self.update_favorite_button()
+        self.details_button.setEnabled(False)
+
+        # Nothing is selected any more: the preview has nothing to show.
+        if self.showing_details:
+            self.show_gallery()
 
     def update_favorite_button(self):
         """Reflect the selected wallpaper's favorite state in the preview."""
@@ -1447,6 +1656,7 @@ class WallpaperWindow(QWidget):
 
         self.update_preview_collections()
         self.update_favorite_button()
+        self.details_button.setEnabled(True)
 
         applicable = can_apply(wallpaper)
         self.apply_button.setEnabled(applicable)

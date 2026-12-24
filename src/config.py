@@ -32,7 +32,8 @@ MONITOR = "eDP-1"
 WALLPAPER_MODE = "cover"
 
 # Static images: the only files hyprpaper can display, so the only ones that
-# can be applied as a wallpaper for now.
+# can be applied as a wallpaper for now. A WebP file can also be animated:
+# its content decides (wallpaper.detect_webp_type()), not its extension.
 SUPPORTED_FORMATS = {
     ".png",
     ".jpg",

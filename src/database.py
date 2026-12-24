@@ -520,6 +520,31 @@ class LibraryDatabase:
 
         return wallpaper
 
+    def set_wallpaper_type(
+        self, wallpaper_id: int, wallpaper_type: WallpaperType
+    ) -> Wallpaper:
+        """Change a wallpaper's type; returns the new record.
+
+        Only the type changes: the ID, favorite status and collection
+        memberships are kept.
+        """
+
+        if wallpaper_type not in WALLPAPER_TYPES:
+            raise ValueError(f"Unknown wallpaper type: {wallpaper_type!r}")
+
+        cursor = self._conn.execute(
+            "UPDATE wallpapers SET type = ? WHERE id = ?",
+            (wallpaper_type, wallpaper_id),
+        )
+
+        if cursor.rowcount == 0:
+            raise NotFoundError(f"Wallpaper {wallpaper_id} does not exist.")
+
+        wallpaper = self.get_wallpaper(wallpaper_id)
+        assert wallpaper is not None
+
+        return wallpaper
+
     def delete_wallpaper(self, wallpaper_id: int) -> bool:
         """Remove a wallpaper from the library database.
 

@@ -32,15 +32,7 @@ def test_static_images_are_still_images(tmp_path: Path, make_image, name: str) -
     assert classify_file(make_image(tmp_path / name)) == "image"
 
 
-def test_animated_webp_stays_an_image_until_phase_4d(tmp_path: Path) -> None:
-    path = tmp_path / "anim.webp"
-    frames = [Image.new("RGB", (64, 40), color) for color in ("red", "green", "blue")]
-    frames[0].save(path, save_all=True, append_images=frames[1:], duration=100)
-
-    with Image.open(path) as image:
-        assert image.is_animated
-
-    assert classify_file(path) == "image"
+# Animated WebP files: see test_webp.py (Phase 4d).
 
 
 def test_corrupt_static_image_is_still_refused(tmp_path: Path) -> None:

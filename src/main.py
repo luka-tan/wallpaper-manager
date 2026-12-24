@@ -38,6 +38,14 @@ def open_library() -> LibraryDatabase:
         logger.info("Skipped %d unsupported files.", len(sync.skipped))
     for path in sync.missing:
         logger.warning("Wallpaper file is missing: %s", path)
+    for path in sync.reclassified:
+        logger.info("Updated the wallpaper type of %s", path)
+    for skipped in sync.unreadable:
+        logger.warning(
+            "Could not read %s (%s); its wallpaper type was kept.",
+            skipped.path,
+            skipped.reason,
+        )
 
     return db
 

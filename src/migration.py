@@ -11,7 +11,9 @@ Two deliberately separate operations:
 ``sync_library()`` runs at every startup.
     Registers files that are not in the database yet, without assigning them
     to any collection. It never removes records: files that disappeared are
-    only reported.
+    only reported. The type of existing WebP records is checked again (a
+    WebP can be still or animated); it only changes when the file could be
+    read.
 
 Neither operation moves, renames or deletes files.
 
@@ -28,7 +30,12 @@ from pathlib import Path
 
 from .config import DATABASE_PATH, WALLPAPER_DIR
 from .database import LibraryDatabase, Wallpaper, normalize_path
-from .wallpaper import UnsupportedFileError, classify_file
+from .wallpaper import (
+    UnsupportedFileError,
+    WebPReadError,
+    classify_file,
+    detect_webp_type,
+)
 
 MIGRATION_FLAG = "legacy_folders_migrated_at"
 
@@ -60,6 +67,10 @@ class SyncReport:
     wallpapers_added: list[Path] = field(default_factory=list)
     skipped: list[SkippedFile] = field(default_factory=list)
     missing: list[Path] = field(default_factory=list)
+    # Existing WebP records whose type changed (still <-> animated).
+    reclassified: list[Path] = field(default_factory=list)
+    # Existing WebP records that could not be read; their type was kept.
+    unreadable: list[SkippedFile] = field(default_factory=list)
 
 
 # --------------------------------------------------
@@ -202,9 +213,41 @@ def sync_library(db: LibraryDatabase, wallpaper_dir: Path) -> SyncReport:
                     db, file.path, report.wallpapers_added, report.skipped
                 )
 
+    _reclassify_webp(db, report)
+
     report.missing = [w.path for w in db.list_wallpapers() if not w.exists]
 
     return report
+
+
+def _reclassify_webp(db: LibraryDatabase, report: SyncReport) -> None:
+    """Correct the type of existing WebP records, in both directions.
+
+    Records registered by this sync were just classified and are skipped,
+    as are missing files. A file that cannot be read keeps its type, is
+    reported in ``unreadable``, and the sync continues.
+    """
+
+    just_added = set(report.wallpapers_added)
+
+    with db.transaction():
+        for wallpaper in db.list_wallpapers():
+            if (
+                wallpaper.path.suffix.lower() != ".webp"
+                or wallpaper.path in just_added
+                or not wallpaper.exists
+            ):
+                continue
+
+            try:
+                detected = detect_webp_type(wallpaper.path)
+            except WebPReadError as error:
+                report.unreadable.append(SkippedFile(wallpaper.path, str(error)))
+                continue
+
+            if detected != wallpaper.type:
+                db.set_wallpaper_type(wallpaper.id, detected)
+                report.reclassified.append(wallpaper.path)
 
 
 # --------------------------------------------------

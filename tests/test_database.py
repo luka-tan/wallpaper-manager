@@ -650,6 +650,39 @@ def test_favorite_is_independent_of_collections(db: LibraryDatabase) -> None:
     assert db.get_wallpaper(wallpaper.id).is_favorite is True
 
 
+def test_set_wallpaper_type_keeps_id_favorite_and_collections(
+    db: LibraryDatabase,
+) -> None:
+    wallpaper, _ = db.add_wallpaper("/tmp/a.webp", "image")
+    space = db.create_collection("Space")
+    db.add_to_collection(wallpaper.id, space.id)
+    db.set_favorite(wallpaper.id, True)
+
+    animated = db.set_wallpaper_type(wallpaper.id, "animated")
+    assert animated.id == wallpaper.id
+    assert animated.type == "animated"
+    assert animated.is_favorite is True
+    assert [c.id for c in db.get_wallpaper_collections(wallpaper.id)] == [space.id]
+
+    # Both directions, and setting the same type twice is harmless.
+    assert db.set_wallpaper_type(wallpaper.id, "image").type == "image"
+    assert db.set_wallpaper_type(wallpaper.id, "image").type == "image"
+
+
+def test_set_wallpaper_type_unknown_wallpaper(db: LibraryDatabase) -> None:
+    with pytest.raises(NotFoundError):
+        db.set_wallpaper_type(9999, "animated")
+
+
+def test_set_wallpaper_type_rejects_unknown_types(db: LibraryDatabase) -> None:
+    wallpaper, _ = db.add_wallpaper("/tmp/a.webp", "image")
+
+    with pytest.raises(ValueError, match="Unknown wallpaper type"):
+        db.set_wallpaper_type(wallpaper.id, "webp")
+
+    assert db.get_wallpaper(wallpaper.id).type == "image"
+
+
 def test_is_favorite_column_rejects_other_values(db: LibraryDatabase) -> None:
     wallpaper, _ = db.add_wallpaper("/tmp/a.png")
 
