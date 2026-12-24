@@ -6,6 +6,7 @@ from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
     QStyleOptionButton,
 )
 
-from . import dialogs
+from . import dialogs, settings
 from .config import WALLPAPER_DIR
 from .importer import import_files
 from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
@@ -65,7 +66,12 @@ WIDE_LAYOUT_MIN_WIDTH = 755
 MINIMUM_WINDOW_SIZE = (520, 300)
 
 APPLY_UNAVAILABLE_TIP = (
-    "Videos cannot be applied yet."
+    "This kind of wallpaper cannot be applied."
+)
+
+SOUND_TIP = (
+    "Play the video's sound. The video then pauses whenever a window is "
+    "active. Takes effect the next time you apply a video."
 )
 
 @contextmanager
@@ -664,6 +670,28 @@ class WallpaperWindow(QWidget):
                 color: #899393;
             }
 
+            QCheckBox#SoundCheck {
+                color: #b6c4c4;
+                spacing: 8px;
+            }
+
+            QCheckBox#SoundCheck:hover {
+                color: #e0e6e6;
+            }
+
+            QCheckBox#SoundCheck::indicator {
+                width: 14px;
+                height: 14px;
+                border: 1px solid #5c6b6c;
+                border-radius: 4px;
+                background-color: #192224;
+            }
+
+            QCheckBox#SoundCheck::indicator:checked {
+                border-color: #80d4dc;
+                background-color: #80d4dc;
+            }
+
             QMenu {
                 background-color: #192224;
                 border: 1px solid #293638;
@@ -1228,6 +1256,14 @@ class WallpaperWindow(QWidget):
         self.favorite_button.setEnabled(False)
         self.favorite_button.clicked.connect(self.toggle_selected_favorite)
 
+        # Only shown for videos; remembered between launches.
+        self.sound_check = QCheckBox("Sound")
+        self.sound_check.setObjectName("SoundCheck")
+        self.sound_check.setToolTip(SOUND_TIP)
+        self.sound_check.setChecked(settings.get_bool(settings.VIDEO_SOUND))
+        self.sound_check.setVisible(False)
+        self.sound_check.toggled.connect(self.on_sound_toggled)
+
         self.apply_button = QPushButton("Apply wallpaper")
         self.apply_button.setObjectName("ApplyButton")
         self.apply_button.setEnabled(False)
@@ -1245,6 +1281,7 @@ class WallpaperWindow(QWidget):
 
         layout.addStretch()
         layout.addWidget(self.favorite_button)
+        layout.addWidget(self.sound_check)
         layout.addWidget(self.apply_button)
 
         self.preview_panel = side_panel("Preview", 285, content, (15, 20, 15, 15))
@@ -1587,6 +1624,7 @@ class WallpaperWindow(QWidget):
         self.collections_label.setText("Collections —")
         self.apply_button.setEnabled(False)
         self.apply_button.setToolTip("")
+        self.sound_check.setVisible(False)
         self.update_favorite_button()
         self.details_button.setEnabled(False)
 
@@ -1676,6 +1714,7 @@ class WallpaperWindow(QWidget):
         self.apply_button.setEnabled(applicable)
         self.apply_button.setText("Apply wallpaper")
         self.apply_button.setToolTip("" if applicable else APPLY_UNAVAILABLE_TIP)
+        self.sound_check.setVisible(wallpaper.type == "video")
 
     def is_selected_path(self, path) -> bool:
         return (
@@ -1714,16 +1753,17 @@ class WallpaperWindow(QWidget):
         if self.selected_wallpaper is None:
             return
 
-        # The button and menu entry are disabled for videos; this is a
-        # second guard so a video is never applied.
+        # The button and menu entry are disabled for what cannot be applied;
+        # this is a second guard.
         if not can_apply(self.selected_wallpaper):
             return
 
         path = self.selected_wallpaper.path
 
         try:
-            with wait_cursor():  # awww may take a few seconds
-                apply_wallpaper(path)
+            # awww and mpvpaper may take a few seconds.
+            with wait_cursor():
+                apply_wallpaper(path, sound=self.sound_check.isChecked())
         except Exception as error:
             QMessageBox.critical(
             self,
@@ -1744,6 +1784,15 @@ class WallpaperWindow(QWidget):
             return
 
         self.apply_button.setText("Applied!")
+
+    def on_sound_toggled(self, checked: bool):
+        # The running video keeps its mode until the next Apply.
+        self.apply_button.setText("Apply wallpaper")
+
+        try:
+            settings.set_value(settings.VIDEO_SOUND, checked)
+        except OSError as error:
+            logger.warning("Could not save the sound setting: %s", error)
 
     # --------------------------------------------------
     # Wallpaper menu

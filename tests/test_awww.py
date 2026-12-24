@@ -4,7 +4,6 @@ No real program runs: subprocess.run is replaced by FakeDesktop, which
 answers like awww, awww-daemon and hyprctl would.
 """
 
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -15,8 +14,6 @@ from src import matugen as matugen_module
 from src import wallpaper as wallpaper_module
 from src.matugen import generate_theme, theme_source
 from src.wallpaper import MissingProgramError, apply_wallpaper
-
-FIXTURES = Path(__file__).parent / "fixtures" / "media"
 
 AWWW = ("awww", "awww-daemon")
 
@@ -156,17 +153,6 @@ def test_awww_error_is_reported(tmp_path: Path, desktop: FakeDesktop) -> None:
 
     with pytest.raises(RuntimeError, match="^Error: failed to decode image$"):
         apply_wallpaper(path)
-
-
-@pytest.mark.parametrize("name", ["h264.mp4", "vp9.webm"])
-def test_videos_are_still_refused(tmp_path: Path, desktop: FakeDesktop, name: str) -> None:
-    desktop.daemon_running = True
-    path = Path(shutil.copy(FIXTURES / name, tmp_path / name))
-
-    with pytest.raises(ValueError, match="Videos cannot be applied yet"):
-        apply_wallpaper(path)
-
-    assert desktop.calls == []
 
 
 # --------------------------------------------------

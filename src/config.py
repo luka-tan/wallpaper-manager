@@ -1,4 +1,5 @@
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -25,10 +26,19 @@ DATABASE_PATH = DATA_DIR / "library.db"
 
 THUMBNAIL_DIR = Path.home() / ".cache" / "wallpaper-manager" / "thumbnails"
 
-# Matugen reads one still image: for an animated wallpaper, its first frame is
-# written here. Kept with the library data, not in ~/.cache, because Matugen
-# templates can point at the image they were generated from ({{image}}).
+# Matugen reads one still image: for an animation or a video, one of its
+# frames is written here. Kept with the library data, not in ~/.cache, because
+# Matugen templates can point at the image they were generated from ({{image}}).
 ANIMATION_FRAME_PATH = DATA_DIR / "animated-wallpaper-frame.png"
+
+# Preferences that are not part of the library (the "Sound" checkbox).
+SETTINGS_PATH = DATA_DIR / "settings.json"
+
+# The session's runtime directory: mpvpaper's control socket lives here.
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+
+# What mpvpaper printed when it was last started (shown when it fails).
+MPVPAPER_LOG_PATH = Path.home() / ".cache" / "wallpaper-manager" / "mpvpaper.log"
 
 THUMBNAIL_SIZE = (320, 200)
 
@@ -46,9 +56,7 @@ SUPPORTED_FORMATS = {
     ".bmp",
 }
 
-# Animated images are applied with awww (Phase 5a). Videos are stored in the
-# library and shown in the gallery, but cannot be applied yet (mpvpaper,
-# Phase 5b).
+# Animated images are applied with awww (Phase 5a).
 ANIMATED_FORMATS = {
     ".gif",
 }
@@ -59,6 +67,7 @@ ANIMATABLE_IMAGE_FORMATS = {
     ".webp",
 }
 
+# Videos are applied with mpvpaper (Phase 5b).
 VIDEO_FORMATS = {
     ".mp4",
     ".webm",

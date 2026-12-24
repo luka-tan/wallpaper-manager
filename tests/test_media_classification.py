@@ -213,10 +213,12 @@ def hyprctl_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 
 @pytest.mark.parametrize("name", VIDEOS)
-def test_apply_refuses_videos(tmp_path: Path, hyprctl_calls, name: str) -> None:
+def test_video_never_reaches_hyprpaper(tmp_path: Path, hyprctl_calls, name: str) -> None:
+    # mpvpaper is "not installed" in tests (conftest): the video is refused
+    # with a clear message (see test_video_wallpaper.py for the real path).
     path = shutil.copy(FIXTURES / name, tmp_path / name)
 
-    with pytest.raises(ValueError, match="Videos cannot be applied yet"):
+    with pytest.raises(MissingProgramError, match="need mpvpaper"):
         apply_wallpaper(Path(path))
 
     assert hyprctl_calls == []
@@ -253,7 +255,7 @@ def test_can_apply_depends_on_type(db: LibraryDatabase, tmp_path: Path) -> None:
 
     assert can_apply(image)
     assert can_apply(gif)
-    assert not can_apply(video)
+    assert can_apply(video)
 
 
 def test_gif_thumbnail_uses_first_frame(tmp_path: Path, make_image) -> None:

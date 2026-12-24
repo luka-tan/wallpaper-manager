@@ -3,7 +3,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from .config import ANIMATION_FRAME_PATH
+from . import video_wallpaper
+from .config import ANIMATION_FRAME_PATH, VIDEO_FORMATS
 
 
 def theme_source(wallpaper: Path) -> Path:
@@ -12,7 +13,11 @@ def theme_source(wallpaper: Path) -> Path:
     A still image is used as is. For an animation (GIF, animated WebP), the
     first frame is written to ANIMATION_FRAME_PATH and that file is used:
     Matugen and the programs its templates configure expect a still image.
+    For a video, it is the frame mpvpaper shows (it was just applied).
     """
+
+    if wallpaper.suffix.lower() in VIDEO_FORMATS:
+        return video_wallpaper.capture_frame(ANIMATION_FRAME_PATH)
 
     try:
         with Image.open(wallpaper) as image:

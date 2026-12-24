@@ -1,5 +1,6 @@
 """GUI tests, rendered off-screen (QT_QPA_PLATFORM is set in conftest.py)."""
 
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1535,8 +1536,8 @@ def test_apply_button_follows_wallpaper_type(media_window: WallpaperWindow) -> N
     assert window.apply_button.toolTip() == ""
 
     window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
-    assert not window.apply_button.isEnabled()
-    assert window.apply_button.toolTip() == "Videos cannot be applied yet."
+    assert window.apply_button.isEnabled()
+    assert window.apply_button.toolTip() == ""
 
     window.select_wallpaper(card_named(window, "still.png").wallpaper)
     assert window.apply_button.isEnabled()
@@ -1546,30 +1547,103 @@ def test_apply_button_follows_wallpaper_type(media_window: WallpaperWindow) -> N
     assert window.apply_button.toolTip() == ""
 
 
-def test_card_menu_disables_apply_for_videos(
-    media_window: WallpaperWindow,
-) -> None:
-    for name, enabled in (("still.png", True), ("loop.gif", True), ("clip.mp4", False)):
+def test_card_menu_can_apply_every_type(media_window: WallpaperWindow) -> None:
+    for name in ("still.png", "loop.gif", "clip.mp4"):
         menu = media_window.build_card_menu(card_named(media_window, name).wallpaper)
         action = menu_action(menu, "Apply wallpaper")
 
-        assert action.isEnabled() is enabled
-        assert ("cannot be applied yet" in action.toolTip()) is not enabled
+        assert action.isEnabled()
+        assert "cannot be applied" not in action.toolTip()
 
 
-def test_apply_selected_never_applies_a_video(
-    media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def record_applies(monkeypatch: pytest.MonkeyPatch) -> list:
     import src.window as window_module
 
     calls = []
-    monkeypatch.setattr(window_module, "apply_wallpaper", calls.append)
-    monkeypatch.setattr(window_module, "generate_theme", calls.append)
+    monkeypatch.setattr(
+        window_module,
+        "apply_wallpaper",
+        lambda path, *, sound: calls.append(("apply", path.name, sound)),
+    )
+    monkeypatch.setattr(
+        window_module, "generate_theme", lambda path: calls.append(("theme", path.name))
+    )
+    return calls
 
+
+def test_sound_checkbox_is_only_shown_for_videos(media_window: WallpaperWindow) -> None:
+    window = media_window
+    window.show()
+
+    window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
+    assert window.sound_check.isVisible()
+    assert not window.sound_check.isChecked()  # sound is off by default
+    assert "window is active" in window.sound_check.toolTip()
+
+    for name in ("still.png", "loop.gif"):
+        window.select_wallpaper(card_named(window, name).wallpaper)
+        assert not window.sound_check.isVisible()
+
+    window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
+    window.clear_preview()
+    assert not window.sound_check.isVisible()
+
+
+@pytest.mark.parametrize("sound", [False, True])
+def test_apply_selected_plays_a_video_with_the_sound_setting(
+    media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch, sound: bool
+) -> None:
+    calls = record_applies(monkeypatch)
+
+    media_window.select_wallpaper(card_named(media_window, "clip.mp4").wallpaper)
+    media_window.sound_check.setChecked(sound)
+    media_window.apply_selected()
+
+    assert calls == [("apply", "clip.mp4", sound), ("theme", "clip.mp4")]
+    assert media_window.apply_button.text() == "Applied!"
+
+
+def test_sound_setting_is_remembered(
+    db: LibraryDatabase, media_window: WallpaperWindow, isolated_settings: Path
+) -> None:
+    media_window.sound_check.setChecked(True)
+
+    assert json.loads(isolated_settings.read_text()) == {"video_sound": True}
+
+    again = WallpaperWindow(db)
+    try:
+        assert again.sound_check.isChecked()
+    finally:
+        again.close()
+        again.deleteLater()
+        flush_deferred_deletes()
+
+
+def test_changing_sound_invites_to_apply_again(
+    media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_applies(monkeypatch)
     media_window.select_wallpaper(card_named(media_window, "clip.mp4").wallpaper)
     media_window.apply_selected()
 
-    assert calls == []
+    media_window.sound_check.setChecked(True)
+
+    # The running video keeps its mode until applied again.
+    assert media_window.apply_button.text() == "Apply wallpaper"
+
+
+def test_unreadable_settings_fall_back_to_no_sound(
+    db: LibraryDatabase, media_window: WallpaperWindow, isolated_settings: Path
+) -> None:
+    isolated_settings.write_text("{not json")
+
+    again = WallpaperWindow(db)
+    try:
+        assert not again.sound_check.isChecked()
+    finally:
+        again.close()
+        again.deleteLater()
+        flush_deferred_deletes()
 
 
 def test_apply_selected_applies_a_gif_and_its_theme(
@@ -1580,7 +1654,7 @@ def test_apply_selected_applies_a_gif_and_its_theme(
     calls = []
     cursors = []
 
-    def fake_apply(path):
+    def fake_apply(path, *, sound):
         cursors.append(QApplication.overrideCursor() is not None)
         calls.append(("apply", path.name))
 
@@ -1604,7 +1678,7 @@ def test_apply_error_restores_the_cursor_before_the_message(
     import src.window as window_module
     from src.wallpaper import MissingProgramError
 
-    def fail(path):
+    def fail(path, *, sound):
         raise MissingProgramError("Animated wallpapers need awww")
 
     shown = []
@@ -2216,7 +2290,8 @@ def test_av1_preview_shows_a_generic_message(
     assert wait_until(lambda: window.preview_image.text().startswith("Video cannot be previewed"))
     assert "AV1" not in window.preview_image.text()
     assert window.resolution_label.text() == "Resolution —"
-    assert not window.apply_button.isEnabled()
+    # mpv decodes AV1 (dav1d) even though the Qt preview cannot.
+    assert window.apply_button.isEnabled()
 
 
 def test_video_file_is_released_before_deletion(
@@ -2315,7 +2390,7 @@ def test_adding_a_gif_and_a_video(adding, prompts, make_image, wait_until) -> No
     assert clip.type_badge.text() == "▶ VIDEO"
     assert wait_until(lambda: not clip.thumbnail.pixmap().isNull())
     window.select_wallpaper(clip.wallpaper)
-    assert not window.apply_button.isEnabled()
+    assert window.apply_button.isEnabled()
     assert window.count_label.text() == "Added 2 wallpapers"
 
 

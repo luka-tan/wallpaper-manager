@@ -74,6 +74,35 @@ def no_real_awww(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wallpaper, "program_installed", lambda name: False)
 
 
+@pytest.fixture(autouse=True)
+def mpv_runtime_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Point mpvpaper's control sockets and log at a throwaway directory.
+
+    Applying any wallpaper stops the app's mpvpaper through its socket: a
+    test must never reach the real session's socket. The directory is short
+    on purpose (a Unix socket path is limited to about 100 bytes).
+    """
+
+    from src import video_wallpaper
+
+    directory = Path(tempfile.mkdtemp(prefix="wm-mpv-", dir="/tmp"))
+    monkeypatch.setattr(video_wallpaper, "RUNTIME_DIR", directory)
+    monkeypatch.setattr(video_wallpaper, "MPVPAPER_LOG_PATH", directory / "mpvpaper.log")
+    yield directory
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Each test starts with no saved preferences (e.g. "Sound" unchecked)."""
+
+    from src import settings
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(settings, "SETTINGS_PATH", path)
+    return path
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

@@ -25,6 +25,7 @@ from .database import (
     WallpaperType,
 )
 from .trash import TrashedFile, move_to_trash, restore_from_trash
+from .video_wallpaper import apply_video, stop_videos
 
 logger = logging.getLogger(__name__)
 
@@ -206,10 +207,10 @@ def classify_file(path: Path) -> WallpaperType:
 
 
 def can_apply(wallpaper: Wallpaper) -> bool:
-    """Whether this wallpaper can be applied: still images (hyprpaper) and
-    animations (awww). Videos cannot yet."""
+    """Whether this wallpaper can be applied: still images (hyprpaper),
+    animations (awww) and videos (mpvpaper)."""
 
-    return wallpaper.type in ("image", "animated")
+    return wallpaper.type in ("image", "animated", "video")
 
 
 def get_wallpapers(
@@ -308,8 +309,13 @@ def delete_wallpaper_permanently(
     return wallpaper
 
 
-def apply_wallpaper(path: Path) -> bool:
-    """Apply a wallpaper: hyprpaper for still images, awww for animations."""
+def apply_wallpaper(path: Path, *, sound: bool = False) -> bool:
+    """Apply a wallpaper: hyprpaper for still images, awww for animations,
+    mpvpaper for videos (``sound`` only matters for videos).
+
+    Only one of them shows a wallpaper at a time: once the new one is on
+    screen, the others are stopped.
+    """
 
     path = path.expanduser().resolve()
 
@@ -319,10 +325,8 @@ def apply_wallpaper(path: Path) -> bool:
     suffix = path.suffix.lower()
 
     if suffix in VIDEO_FORMATS:
-        raise ValueError(
-            "Videos cannot be applied yet; "
-            "only images and animations are supported."
-        )
+        apply_video_wallpaper(path, sound)
+        return True
 
     if suffix in ANIMATED_FORMATS:
         apply_animation(path)
@@ -366,10 +370,24 @@ def apply_still_image(path: Path) -> None:
     if result.returncode != 0:
         raise RuntimeError(result.stderr or result.stdout)
 
-    # awww draws above hyprpaper: while its daemon runs, the image hyprpaper
-    # just received stays hidden behind the last animation. Stopping it
-    # afterwards (not before) means the screen never flashes an old wallpaper.
+    # awww and mpvpaper draw above hyprpaper: while one runs, the image
+    # hyprpaper just received stays hidden behind it. Stopping them afterwards
+    # (not before) means the screen never flashes an old wallpaper.
     # "awww clear" would not do: it covers the screen with a plain colour.
+    stop_awww()
+    stop_videos()
+
+
+def apply_video_wallpaper(path: Path, sound: bool) -> None:
+    """Play a video with mpvpaper (see video_wallpaper.py), then stop awww."""
+
+    if not program_installed("mpvpaper"):
+        raise MissingProgramError(
+            "Video wallpapers need mpvpaper, which is not installed.\n\n"
+            "Install the mpvpaper package, then try again."
+        )
+
+    apply_video(path, sound)
     stop_awww()
 
 
@@ -410,6 +428,8 @@ def apply_animation(path: Path) -> None:
 
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+
+    stop_videos()
 
 
 def awww_daemon_running() -> bool:
