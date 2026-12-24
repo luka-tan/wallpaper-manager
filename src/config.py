@@ -48,6 +48,12 @@ ANIMATED_FORMATS = {
     ".gif",
 }
 
+# Static image formats whose files can also be animations (their content
+# decides). Listed under both "Images" and "Animated images" when adding.
+ANIMATABLE_IMAGE_FORMATS = {
+    ".webp",
+}
+
 VIDEO_FORMATS = {
     ".mp4",
     ".webm",

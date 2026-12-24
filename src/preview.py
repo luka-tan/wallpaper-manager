@@ -1,10 +1,12 @@
-"""The preview area: a still image, an animated GIF or a playing video.
+"""The preview area: a still image, an animation or a playing video.
 
 ``MediaPreview`` shows one wallpaper at a time:
 
 - still images: a scaled QPixmap, exactly as before Phase 4;
-- GIFs: a QMovie, looping forever (a GIF with a single frame is shown as a
-  still image, so no timer runs for nothing);
+- animations (GIFs and animated WebP files, type "animated"): a QMovie,
+  looping forever (a file with a single frame is shown as a still image, so
+  no timer runs for nothing). WebP is read by Qt's qwebp plugin, shipped
+  with PySide6;
 - videos: a QMediaPlayer drawing into a QVideoWidget, muted (no audio output
   is ever attached) and looping.
 
@@ -114,7 +116,7 @@ class MediaPreview(QStackedWidget):
 
         self._player: QMediaPlayer | None = None
         self._movie: QMovie | None = None
-        self._movie_size = QSize()  # the GIF's own size (the movie is scaled)
+        self._movie_size = QSize()  # the animation's own size (the movie is scaled)
         self._path: Path | None = None
         self._has_frame = False
         self._paused_by_hide = False
@@ -176,7 +178,11 @@ class MediaPreview(QStackedWidget):
         return image.size()
 
     def show_gif(self, path: Path) -> QSize | None:
-        """Animate a GIF; return its size, or None if unreadable."""
+        """Animate a GIF or animated WebP; return its size, or None if unreadable.
+
+        A truncated animation has no readable frame: it is shown as an
+        unreadable still image ("Preview unavailable").
+        """
 
         if self._movie is not None and self._path == path:
             return self._movie_size  # already playing it
@@ -197,7 +203,7 @@ class MediaPreview(QStackedWidget):
 
         movie.setCacheMode(QMovie.CacheMode.CacheNone)  # frames read as needed
         movie.setScaledSize(_fit(size))
-        # A GIF may ask to play only N times; the preview always loops.
+        # A GIF or WebP may ask to play only N times; the preview always loops.
         movie.finished.connect(lambda m=movie: self._restart_movie(m))
         movie.error.connect(lambda error, m=movie: self._on_movie_error(m, error))
 

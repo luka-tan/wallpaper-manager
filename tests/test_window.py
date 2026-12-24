@@ -1967,6 +1967,53 @@ def test_animated_webp_cannot_be_applied_from_the_window(
     assert window.apply_button.isEnabled()
 
 
+def test_animated_webp_is_animated_in_the_preview(
+    webp_library: LibraryDatabase, open_window
+) -> None:
+    from PySide6.QtGui import QMovie
+
+    window = open_window(webp_library)
+
+    for name in ("anim.webp", "LOUD.WEBP"):
+        window.select_wallpaper(card_named(window, name).wallpaper)
+        movie = window.preview.movie
+        assert movie is not None and movie.state() == QMovie.MovieState.Running
+        assert window.resolution_label.text() == "Resolution  64 × 40"
+        assert window.format_label.text() == "Format  WEBP"
+
+    window.select_wallpaper(card_named(window, "still.webp").wallpaper)
+    assert window.preview.movie is None
+    assert not window.preview_image.pixmap().isNull()
+
+
+def test_reclassified_webp_is_animated_after_the_sync(
+    db: LibraryDatabase, tmp_path: Path, open_window
+) -> None:
+    """End to end: a record from before Phase 4d animates after startup."""
+
+    from PIL import Image
+    from PySide6.QtGui import QMovie
+
+    from src.migration import sync_library
+
+    library = tmp_path / "Wallpapers"
+    library.mkdir()
+    frames = [Image.new("RGB", (64, 40), c) for c in ("red", "green", "blue")]
+    path = library / "old.webp"
+    frames[0].save(path, save_all=True, append_images=frames[1:])
+    record, _ = db.add_wallpaper(path, "image")  # registered before Phase 4d
+
+    sync_library(db, library)
+    window = open_window(db)
+    card = card_named(window, "old.webp")
+
+    assert card.wallpaper.id == record.id
+    assert card.type_badge.text() == "WEBP"
+    window.select_wallpaper(card.wallpaper)
+    assert window.preview.movie.state() == QMovie.MovieState.Running
+    assert not window.apply_button.isEnabled()
+
+
 # --------------------------------------------------
 # Animated preview in the window (Phase 4c)
 # --------------------------------------------------

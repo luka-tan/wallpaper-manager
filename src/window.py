@@ -1113,7 +1113,9 @@ class WallpaperWindow(QWidget):
 
         self.add_button = QPushButton("+  Add wallpaper")
         self.add_button.setObjectName("AddButton")
-        self.add_button.setToolTip("Copy images, GIFs or videos into the library")
+        self.add_button.setToolTip(
+            "Copy images, animations (GIF, WebP) or videos into the library"
+        )
         self.add_button.clicked.connect(self.add_wallpapers)
         header.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1184,7 +1186,7 @@ class WallpaperWindow(QWidget):
         title = QLabel("PREVIEW")
         title.setObjectName("SectionLabel")
 
-        # Still image, animated GIF or video (see preview.py).
+        # Still image, animation (GIF, animated WebP) or video (see preview.py).
         self.preview = MediaPreview()
         self.preview.video_started.connect(self.on_preview_video_started)
         self.preview.failed.connect(self.on_preview_failed)
@@ -1701,7 +1703,7 @@ class WallpaperWindow(QWidget):
             return
 
         # The button and menu entry are disabled for these; this is a
-        # second guard so a GIF or video never reaches hyprpaper.
+        # second guard so an animation or video never reaches hyprpaper.
         if not can_apply(self.selected_wallpaper):
             return
 

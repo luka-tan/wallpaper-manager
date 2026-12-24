@@ -187,12 +187,17 @@ def test_choose_collections_result(
 
 
 def test_file_filters_come_from_the_configuration() -> None:
-    from src.config import ANIMATED_FORMATS, SUPPORTED_FORMATS, VIDEO_FORMATS
+    from src.config import (
+        ANIMATABLE_IMAGE_FORMATS,
+        ANIMATED_FORMATS,
+        SUPPORTED_FORMATS,
+        VIDEO_FORMATS,
+    )
 
     filters = dialogs.wallpaper_file_filters()
 
     assert [f.split(" (")[0] for f in filters] == [
-        "Wallpapers", "Images", "Animated GIF", "Videos", "All files",
+        "Wallpapers", "Images", "Animated images", "Videos", "All files",
     ]
     every = SUPPORTED_FORMATS | ANIMATED_FORMATS | VIDEO_FORMATS
     for extension in every:
@@ -207,7 +212,9 @@ def test_file_filters_come_from_the_configuration() -> None:
 
     assert patterns(filters[0]) == expected(every)
     assert patterns(filters[1]) == expected(SUPPORTED_FORMATS)
-    assert patterns(filters[2]) == expected(ANIMATED_FORMATS)
+    # WebP may be still or animated: offered under both.
+    assert patterns(filters[2]) == expected(ANIMATED_FORMATS | ANIMATABLE_IMAGE_FORMATS)
+    assert "*.webp" in patterns(filters[1]) and "*.WEBP" in patterns(filters[2])
     assert patterns(filters[3]) == expected(VIDEO_FORMATS)
     assert filters[4] == "All files (*)"
 

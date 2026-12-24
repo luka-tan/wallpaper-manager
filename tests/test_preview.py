@@ -202,6 +202,102 @@ def test_selecting_the_same_gif_again_does_not_restart_it(
 
 
 # --------------------------------------------------
+# Animated WebP (Phase 4d): same QMovie path as GIFs
+# --------------------------------------------------
+
+
+def make_webp(path: Path, frames: int = 3, duration: int = 30, loop: int = 0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
+    images = [Image.new("RGB", (100, 50), colors[i % 3]) for i in range(frames)]
+    images[0].save(
+        path, save_all=True, append_images=images[1:], duration=duration, loop=loop
+    )
+    return path
+
+
+@pytest.mark.parametrize("name", ["loop.webp", "LOOP.WEBP"])
+def test_animated_webp_plays(tmp_path: Path, make_preview, wait_until, name: str) -> None:
+    preview, _ = make_preview()
+
+    size = preview.show_gif(make_webp(tmp_path / name))
+
+    assert size == QSize(100, 50)
+    movie = preview.movie
+    assert movie is not None and movie.state() == QMovie.MovieState.Running
+    assert movie.frameCount() == 3
+    assert movie.scaledSize() == QSize(253, 126)
+    assert preview.currentWidget() is preview.movie_label
+    frames_seen = set()
+    assert wait_until(lambda: frames_seen.add(movie.currentFrameNumber()) or len(frames_seen) == 3)
+
+
+def test_webp_that_plays_once_keeps_looping(
+    tmp_path: Path, make_preview, wait_until
+) -> None:
+    # loop=1: the file asks to be played a single time.
+    preview, _ = make_preview()
+    preview.show_gif(make_webp(tmp_path / "once.webp", frames=2, duration=20, loop=1))
+    movie = preview.movie
+    restarts = []
+    movie.started.connect(lambda: restarts.append(1))
+
+    assert wait_until(lambda: len(restarts) >= 3)
+    assert movie.state() == QMovie.MovieState.Running
+
+
+def test_truncated_animated_webp_is_unavailable(tmp_path: Path, make_preview) -> None:
+    path = make_webp(tmp_path / "half.webp")
+    path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+    preview, _ = make_preview()
+
+    assert preview.show_gif(path) is None
+    assert preview.movie is None
+    assert preview.image_label.text() == "Preview unavailable"
+
+
+def test_selecting_the_same_webp_again_does_not_restart_it(
+    tmp_path: Path, make_preview
+) -> None:
+    path = make_webp(tmp_path / "loop.webp")
+    preview, _ = make_preview()
+    preview.show_gif(path)
+    movie = preview.movie
+
+    assert preview.show_gif(path) == QSize(100, 50)
+    assert preview.movie is movie
+
+
+def test_switching_from_a_webp_releases_the_movie(
+    tmp_path: Path, make_image, make_preview
+) -> None:
+    preview, _ = make_preview()
+    preview.show_gif(make_webp(tmp_path / "loop.webp"))
+    movie = preview.movie
+    destroyed = []
+    movie.destroyed.connect(lambda: destroyed.append(1))
+
+    preview.show_image(make_image(tmp_path / "still.png"))
+    flush_deferred_deletes()
+
+    assert preview.movie is None
+    assert destroyed == [1]
+
+
+def test_webp_pauses_while_hidden(tmp_path: Path, make_preview) -> None:
+    preview, _ = make_preview()
+    preview.show()
+    preview.show_gif(make_webp(tmp_path / "loop.webp"))
+    movie = preview.movie
+
+    preview.hide()
+    assert movie.state() == QMovie.MovieState.Paused
+
+    preview.show()
+    assert movie.state() == QMovie.MovieState.Running
+
+
+# --------------------------------------------------
 # Videos that play
 # --------------------------------------------------
 

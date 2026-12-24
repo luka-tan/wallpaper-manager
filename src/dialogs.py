@@ -25,7 +25,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .config import ANIMATED_FORMATS, SUPPORTED_FORMATS, VIDEO_FORMATS
+from .config import (
+    ANIMATABLE_IMAGE_FORMATS,
+    ANIMATED_FORMATS,
+    SUPPORTED_FORMATS,
+    VIDEO_FORMATS,
+)
 from .database import MAX_COLLECTION_NAME_LENGTH, Collection
 from .importer import ImportReport
 
@@ -274,7 +279,7 @@ def wallpaper_file_filters() -> list[str]:
     return [
         f"Wallpapers ({_patterns(every)})",
         f"Images ({_patterns(SUPPORTED_FORMATS)})",
-        f"Animated GIF ({_patterns(ANIMATED_FORMATS)})",
+        f"Animated images ({_patterns(ANIMATED_FORMATS | ANIMATABLE_IMAGE_FORMATS)})",
         f"Videos ({_patterns(VIDEO_FORMATS)})",
         "All files (*)",
     ]
