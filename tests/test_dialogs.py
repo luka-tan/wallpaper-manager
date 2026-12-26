@@ -10,8 +10,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
-from src import dialogs
-from src.database import MAX_COLLECTION_NAME_LENGTH, Collection
+from wallpaper_manager import dialogs
+from wallpaper_manager.database import MAX_COLLECTION_NAME_LENGTH, Collection
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -187,7 +187,7 @@ def test_choose_collections_result(
 
 
 def test_file_filters_come_from_the_configuration() -> None:
-    from src.config import (
+    from wallpaper_manager.config import (
         ANIMATABLE_IMAGE_FORMATS,
         ANIMATED_FORMATS,
         SUPPORTED_FORMATS,
@@ -247,8 +247,8 @@ def test_cancelled_file_dialog_gives_no_files(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_import_summary_text(tmp_path: Path) -> None:
-    from src.database import Wallpaper
-    from src.importer import ImportReport
+    from wallpaper_manager.database import Wallpaper
+    from wallpaper_manager.importer import ImportReport
 
     existing = Wallpaper(1, tmp_path / "a.png", "a.png", "image", "2026-11-24")
     report = ImportReport(

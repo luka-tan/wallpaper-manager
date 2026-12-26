@@ -1,4 +1,4 @@
-"""Restoring the last wallpaper at login ("python -m src.main --restore").
+"""Restoring the last wallpaper at login ("wallpaper-manager --restore").
 
 No real program runs: apply_wallpaper and hyprctl are faked.
 """
@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from src import main as main_module
-from src import restore as restore_module
-from src import settings
-from src.restore import hyprpaper_ready, restore
-from src.window import WallpaperWindow
+from wallpaper_manager import main as main_module
+from wallpaper_manager import restore as restore_module
+from wallpaper_manager import settings
+from wallpaper_manager.restore import hyprpaper_ready, restore
+from wallpaper_manager.window import WallpaperWindow
 
 from tests.test_window import card_named, record_applies
 
@@ -125,7 +125,7 @@ def test_apply_remembers_the_wallpaper_and_its_sound(
 def test_failed_apply_is_not_remembered(
     media_window_for_restore: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     def fail(path, *, sound):
         raise RuntimeError("hyprpaper is not running")
@@ -143,7 +143,7 @@ def test_failed_apply_is_not_remembered(
 def test_theme_failure_still_remembers(
     media_window_for_restore: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     record_applies(monkeypatch)
 
@@ -278,7 +278,7 @@ def test_restore_option_opens_no_window(
     monkeypatch.setattr(main_module, "open_library", pytest.fail)
 
     def fake_restore():
-        logging.getLogger("src.restore").info("Restored /walls/a.png")
+        logging.getLogger("wallpaper_manager.restore").info("Restored /walls/a.png")
         return 0
 
     monkeypatch.setattr(main_module, "restore", fake_restore)
@@ -312,7 +312,7 @@ def test_qt_options_are_left_to_qt() -> None:
 def test_help_describes_restore() -> None:
     # A real run (no window: --help exits first), in the test sandbox.
     result = subprocess.run(
-        [sys.executable, "-m", "src.main", "--help"],
+        [sys.executable, "-m", "wallpaper_manager", "--help"],
         capture_output=True,
         text=True,
         timeout=30,

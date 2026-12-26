@@ -1,4 +1,4 @@
-"""Adding wallpaper files to the library (src/importer.py).
+"""Adding wallpaper files to the library (wallpaper_manager/importer.py).
 
 Every test uses a temporary database, library folder and source folder.
 """
@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from src import importer
-from src.database import LibraryDatabase, NotFoundError
-from src.importer import COPY_BLOCK_SIZE, copy_into, file_sha256, import_files
+from wallpaper_manager import importer
+from wallpaper_manager.database import LibraryDatabase, NotFoundError
+from wallpaper_manager.importer import COPY_BLOCK_SIZE, copy_into, file_sha256, import_files
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
 

@@ -1,4 +1,4 @@
-"""Restore the last applied wallpaper at login ("python -m src.main --restore").
+"""Restore the last applied wallpaper at login ("wallpaper-manager --restore").
 
 Run once when Hyprland starts. No window, no library scan: it applies the
 wallpaper saved by the last "Apply" again, with the same sound setting. The

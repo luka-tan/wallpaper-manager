@@ -10,9 +10,9 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QPoint, QRect, Qt
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
-from src import dialogs
-from src.database import Collection, LibraryDatabase, Wallpaper
-from src.window import PanelScrollArea, WallpaperCard, WallpaperWindow
+from wallpaper_manager import dialogs
+from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
+from wallpaper_manager.window import PanelScrollArea, WallpaperCard, WallpaperWindow
 
 
 @dataclass
@@ -1130,8 +1130,8 @@ def test_delete_failure_shows_error_and_keeps_card(
     prompts,
     monkeypatch,
 ) -> None:
-    import src.window
-    from src.wallpaper import DeletionError
+    import wallpaper_manager.window
+    from wallpaper_manager.wallpaper import DeletionError
 
     db, _, _ = populated
     a = card_named(window, "a.png").wallpaper
@@ -1139,7 +1139,7 @@ def test_delete_failure_shows_error_and_keeps_card(
     def failing_delete(db, wallpaper_id):
         raise DeletionError("Could not move it to the Trash: Permission denied")
 
-    monkeypatch.setattr(src.window, "delete_wallpaper_permanently", failing_delete)
+    monkeypatch.setattr(wallpaper_manager.window, "delete_wallpaper_permanently", failing_delete)
 
     trigger(window.build_card_menu(a), "Delete from library…")
 
@@ -1153,8 +1153,8 @@ def test_inconsistent_delete_reports_trash_location(
     prompts,
     monkeypatch,
 ) -> None:
-    import src.window
-    from src.wallpaper import InconsistentDeletionError
+    import wallpaper_manager.window
+    from wallpaper_manager.wallpaper import InconsistentDeletionError
 
     db, _, _ = populated
     a = card_named(window, "a.png").wallpaper
@@ -1164,7 +1164,7 @@ def test_inconsistent_delete_reports_trash_location(
         a.path.unlink()  # the file really is gone from its folder
         raise InconsistentDeletionError(a.path, trash_location)
 
-    monkeypatch.setattr(src.window, "delete_wallpaper_permanently", inconsistent_delete)
+    monkeypatch.setattr(wallpaper_manager.window, "delete_wallpaper_permanently", inconsistent_delete)
 
     trigger(window.build_card_menu(a), "Delete from library…")
 
@@ -1557,7 +1557,7 @@ def test_card_menu_can_apply_every_type(media_window: WallpaperWindow) -> None:
 
 
 def record_applies(monkeypatch: pytest.MonkeyPatch) -> list:
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     calls = []
     monkeypatch.setattr(
@@ -1649,7 +1649,7 @@ def test_unreadable_settings_fall_back_to_no_sound(
 def test_apply_selected_applies_a_gif_and_its_theme(
     media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     calls = []
     cursors = []
@@ -1675,8 +1675,8 @@ def test_apply_selected_applies_a_gif_and_its_theme(
 def test_apply_error_restores_the_cursor_before_the_message(
     media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.window as window_module
-    from src.wallpaper import MissingProgramError
+    import wallpaper_manager.window as window_module
+    from wallpaper_manager.wallpaper import MissingProgramError
 
     def fail(path, *, sound):
         raise MissingProgramError("Animated wallpapers need awww")
@@ -1741,7 +1741,7 @@ def test_video_is_never_decoded_as_an_image(
 ) -> None:
     import shutil
 
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     clip = tmp_path / "clip.webm"
     shutil.copy(MEDIA_FIXTURES / "vp9.webm", clip)
@@ -1807,7 +1807,7 @@ def video_library(
 
     import shutil
 
-    from src import wallpaper as wallpaper_module
+    from wallpaper_manager import wallpaper as wallpaper_module
 
     monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
 
@@ -1932,7 +1932,7 @@ def test_timeout_shows_unavailable_and_retries_next_start(
     wait_until,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src import media
+    from wallpaper_manager import media
 
     monkeypatch.setattr(media, "VIDEO_THUMBNAIL_TIMEOUT_MS", 1)
     first = open_window(video_library)
@@ -1981,7 +1981,7 @@ def test_deleting_a_video_removes_its_cached_files(
     prompts,
 ) -> None:
     # The file goes to the sandbox Trash (HOME is redirected in conftest).
-    from src.wallpaper import failure_marker_path, thumbnail_path_for
+    from wallpaper_manager.wallpaper import failure_marker_path, thumbnail_path_for
 
     window = open_window(video_library)
     assert wait_until(
@@ -2028,8 +2028,8 @@ def webp_library(
 
     from PIL import Image
 
-    from src import wallpaper as wallpaper_module
-    from src.wallpaper import classify_file
+    from wallpaper_manager import wallpaper as wallpaper_module
+    from wallpaper_manager.wallpaper import classify_file
 
     monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
 
@@ -2122,7 +2122,7 @@ def test_reclassified_webp_is_animated_after_the_sync(
     from PIL import Image
     from PySide6.QtGui import QMovie
 
-    from src.migration import sync_library
+    from wallpaper_manager.migration import sync_library
 
     library = tmp_path / "Wallpapers"
     library.mkdir()
@@ -2245,7 +2245,7 @@ def test_rapid_selection_in_the_window(
 def test_late_video_details_do_not_overwrite_a_newer_selection(
     video_library: LibraryDatabase, open_window
 ) -> None:
-    from src.preview import VideoInfo
+    from wallpaper_manager.preview import VideoInfo
 
     window = open_window(video_library)
     old = card_named(window, "h264.mp4").wallpaper
@@ -2301,7 +2301,7 @@ def test_video_file_is_released_before_deletion(
     prompts,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     window = open_window(video_library)
     clip = card_named(window, "h264.mp4").wallpaper
@@ -2332,7 +2332,7 @@ def test_video_file_is_released_before_deletion(
 def adding(window: WallpaperWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """The window, with a temporary library folder, cache and source folder."""
 
-    from src import wallpaper as wallpaper_module
+    from wallpaper_manager import wallpaper as wallpaper_module
 
     window.library_dir = tmp_path / "Library"
     monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
@@ -2397,7 +2397,7 @@ def test_adding_a_gif_and_a_video(adding, prompts, make_image, wait_until) -> No
 def test_adding_never_applies_a_wallpaper(
     adding, prompts, make_image, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     calls = []
     monkeypatch.setattr(window_module, "apply_wallpaper", calls.append)
@@ -2558,7 +2558,7 @@ def test_collection_deleted_before_import(adding, prompts, make_image, populated
 def test_wait_cursor_is_always_restored(
     adding, prompts, make_image, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.window as window_module
+    import wallpaper_manager.window as window_module
 
     window, downloads = adding
     prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
@@ -2868,7 +2868,7 @@ def card_menu_texts(window: WallpaperWindow, card) -> list[str]:
 
 
 def test_wide_layout_threshold(layout_library: LibraryDatabase, open_window) -> None:
-    from src.window import WIDE_LAYOUT_MIN_WIDTH
+    from wallpaper_manager.window import WIDE_LAYOUT_MIN_WIDTH
 
     window = open_window(layout_library)
 
@@ -3051,7 +3051,7 @@ def narrow_media_library(
 ) -> LibraryDatabase:
     import shutil
 
-    from src import wallpaper as wallpaper_module
+    from wallpaper_manager import wallpaper as wallpaper_module
 
     monkeypatch.setattr(wallpaper_module, "THUMBNAIL_DIR", tmp_path / "thumbnails")
     layout_library.add_wallpaper(make_image(tmp_path / "loop.gif", frames=3), "animated")

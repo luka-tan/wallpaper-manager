@@ -1,3 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wallpaper-manager"
+version = "0.1.0"
+description = "A wallpaper manager for Hyprland: still images, animations and videos, with Matugen colour themes."
+license = "GPL-3.0-or-later"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6>=6.12",
+    "Pillow>=13.0",
+]
+keywords = ["hyprland", "wallpaper", "wayland", "hyprpaper", "mpvpaper", "awww", "matugen"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Desktop Environment",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2"]
+
+[project.scripts]
+wallpaper-manager = "wallpaper_manager.main:main"
+
+[tool.setuptools]
+packages = ["wallpaper_manager"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

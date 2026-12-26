@@ -1,4 +1,4 @@
-"""Phase 4c: the animated preview (src/preview.py).
+"""Phase 4c: the animated preview (wallpaper_manager/preview.py).
 
 Lifecycle and Qt signal tests: players and movies are released, signals from
 objects that are no longer current are ignored, failures are classified like
@@ -15,8 +15,8 @@ from PySide6.QtCore import QCoreApplication, QEvent, QSize
 from PySide6.QtGui import QImage, QMovie
 from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame
 
-from src import wallpaper as wallpaper_module
-from src.media import (
+from wallpaper_manager import wallpaper as wallpaper_module
+from wallpaper_manager.media import (
     MESSAGE_NO_VIDEO,
     MESSAGE_NOT_DECODED,
     MESSAGE_PREVIEW_TIMEOUT,
@@ -24,8 +24,8 @@ from src.media import (
     read_failure_marker,
     write_failure_marker,
 )
-from src.preview import MediaPreview, VideoInfo
-from src.wallpaper import failure_marker_path
+from wallpaper_manager.preview import MediaPreview, VideoInfo
+from wallpaper_manager.wallpaper import failure_marker_path
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
 PLAYABLE = [

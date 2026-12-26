@@ -1,4 +1,4 @@
-"""Tests for src/trash.py, using Qt's real Trash implementation.
+"""Tests for wallpaper_manager/trash.py, using Qt's real Trash implementation.
 
 conftest.py points XDG_DATA_HOME at a sandbox on the same drive as tmp_path,
 so Qt uses the sandbox's Trash. Every test checks that, so the user's real
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from src.trash import (
+from wallpaper_manager.trash import (
     TrashError,
     TrashedFile,
     info_path_for,

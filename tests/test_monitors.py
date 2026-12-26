@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from src import matugen as matugen_module
-from src import video_wallpaper
-from src import wallpaper as wallpaper_module
-from src.matugen import generate_theme
-from src.wallpaper import apply_wallpaper, target_monitors
+from wallpaper_manager import matugen as matugen_module
+from wallpaper_manager import video_wallpaper
+from wallpaper_manager import wallpaper as wallpaper_module
+from wallpaper_manager.matugen import generate_theme
+from wallpaper_manager.wallpaper import apply_wallpaper, target_monitors
 
 TWO_MONITORS = json.dumps([{"name": "eDP-1", "id": 0}, {"name": "HDMI-A-1", "id": 1}])
 

@@ -10,10 +10,10 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from src import matugen as matugen_module
-from src import wallpaper as wallpaper_module
-from src.matugen import generate_theme, theme_source
-from src.wallpaper import MissingProgramError, apply_wallpaper
+from wallpaper_manager import matugen as matugen_module
+from wallpaper_manager import wallpaper as wallpaper_module
+from wallpaper_manager.matugen import generate_theme, theme_source
+from wallpaper_manager.wallpaper import MissingProgramError, apply_wallpaper
 
 AWWW = ("awww", "awww-daemon")
 

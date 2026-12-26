@@ -1,4 +1,4 @@
-"""Phase 4b: asynchronous video thumbnails (src/media.py)."""
+"""Phase 4b: asynchronous video thumbnails (wallpaper_manager/media.py)."""
 
 import json
 import os
@@ -11,9 +11,9 @@ from PIL import Image
 from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import QMediaPlayer
 
-from src import media
-from src import wallpaper as wallpaper_module
-from src.media import (
+from wallpaper_manager import media
+from wallpaper_manager import wallpaper as wallpaper_module
+from wallpaper_manager.media import (
     MESSAGE_NO_VIDEO,
     MESSAGE_NOT_DECODED,
     MESSAGE_TIMEOUT,
@@ -24,7 +24,7 @@ from src.media import (
     thumbnail_position_ms,
     write_failure_marker,
 )
-from src.wallpaper import (
+from wallpaper_manager.wallpaper import (
     cached_thumbnail,
     failure_marker_path,
     remove_thumbnail,

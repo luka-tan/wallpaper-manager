@@ -1,4 +1,4 @@
-"""Video container identification from file content (src/containers.py)."""
+"""Video container identification from file content (wallpaper_manager/containers.py)."""
 
 import re
 import shutil
@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from src import containers
-from src.containers import ContainerError, check_video_container, identify_container
+from wallpaper_manager import containers
+from wallpaper_manager.containers import ContainerError, check_video_container, identify_container
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
 

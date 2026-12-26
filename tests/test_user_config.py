@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from src import user_config
+from wallpaper_manager import user_config
 
 
 @pytest.fixture
@@ -158,9 +158,9 @@ def test_app_uses_the_config_file(home: Path) -> None:
     )
     env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
 
-    # A fresh interpreter: src.config reads the file when it is imported.
+    # A fresh interpreter: wallpaper_manager.config reads the file when it is imported.
     result = subprocess.run(
-        [sys.executable, "-c", "from src import config; print(config.MONITOR, config.WALLPAPER_DIR)"],
+        [sys.executable, "-c", "from wallpaper_manager import config; print(config.MONITOR, config.WALLPAPER_DIR)"],
         capture_output=True,
         text=True,
         timeout=30,
@@ -176,7 +176,7 @@ def test_app_defaults_without_a_config_file(home: Path) -> None:
     env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
 
     result = subprocess.run(
-        [sys.executable, "-c", "from src import config; print(config.MONITOR, config.WALLPAPER_DIR)"],
+        [sys.executable, "-c", "from wallpaper_manager import config; print(config.MONITOR, config.WALLPAPER_DIR)"],
         capture_output=True,
         text=True,
         timeout=30,

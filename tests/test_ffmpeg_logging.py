@@ -1,4 +1,4 @@
-"""FFmpeg log level (src/ffmpeg_logging.py).
+"""FFmpeg log level (wallpaper_manager/ffmpeg_logging.py).
 
 The level is process-wide: every test restores it.
 """
@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from PySide6.QtMultimedia import QMediaPlayer
 
-from src import ffmpeg_logging
-from src.ffmpeg_logging import LEVELS, configure_ffmpeg_logging, current_level
+from wallpaper_manager import ffmpeg_logging
+from wallpaper_manager.ffmpeg_logging import LEVELS, configure_ffmpeg_logging, current_level
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def fresh(qapp, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_default_keeps_errors_only(fresh, caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.INFO, logger="src.ffmpeg_logging"):
+    with caplog.at_level(logging.INFO, logger="wallpaper_manager.ffmpeg_logging"):
         assert configure_ffmpeg_logging() == "error"
 
     assert current_level() == LEVELS["error"] == 16
@@ -59,7 +59,7 @@ def test_invalid_value_falls_back_with_a_warning(
 ) -> None:
     monkeypatch.setenv(ffmpeg_logging.ENVIRONMENT_VARIABLE, "loud")
 
-    with caplog.at_level(logging.WARNING, logger="src.ffmpeg_logging"):
+    with caplog.at_level(logging.WARNING, logger="wallpaper_manager.ffmpeg_logging"):
         assert configure_ffmpeg_logging() == "error"
 
     assert "Ignoring WALLPAPER_MANAGER_FFMPEG_LOG='loud'" in caplog.text
@@ -87,7 +87,7 @@ def test_missing_library_changes_nothing_and_retries_later(
 
 
 def test_players_apply_the_configuration(fresh) -> None:
-    from src.media import VideoThumbnailer
+    from wallpaper_manager.media import VideoThumbnailer
 
     thumbnailer = VideoThumbnailer()
 

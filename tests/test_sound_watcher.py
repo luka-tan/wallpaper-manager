@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from src import sound_watcher
-from src.sound_watcher import active_from_event, watch, window_is_active
+from wallpaper_manager import sound_watcher
+from wallpaper_manager.sound_watcher import active_from_event, watch, window_is_active
 from tests.fake_mpv import FakeMpv
 
 

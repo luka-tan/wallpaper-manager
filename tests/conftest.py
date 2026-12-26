@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 # Safety net: point HOME and XDG_DATA_HOME at a throwaway directory *before*
-# any project module is imported. src/config.py computes its default paths
+# any project module is imported. wallpaper_manager/config.py computes its default paths
 # from these, so a test that accidentally relies on a default path can never
 # touch the real wallpaper library or the real database.
 _SANDBOX = Path(tempfile.mkdtemp(prefix="wallpaper-manager-tests-"))
@@ -25,7 +25,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PIL import Image  # noqa: E402
 
-from src.database import LibraryDatabase  # noqa: E402
+from wallpaper_manager.database import LibraryDatabase  # noqa: E402
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -71,7 +71,7 @@ def no_real_awww(monkeypatch: pytest.MonkeyPatch) -> None:
     the awww path patch program_installed() and subprocess.run themselves.
     """
 
-    from src import wallpaper
+    from wallpaper_manager import wallpaper
 
     monkeypatch.setattr(wallpaper, "program_installed", lambda name: False)
 
@@ -85,7 +85,7 @@ def one_monitor_no_matugen(monkeypatch: pytest.MonkeyPatch) -> None:
     desktop theme: tests of it patch matugen_installed() and subprocess.run.
     """
 
-    from src import matugen, video_wallpaper, wallpaper
+    from wallpaper_manager import matugen, video_wallpaper, wallpaper
 
     monkeypatch.setattr(wallpaper, "MONITOR", "eDP-1")
     monkeypatch.setattr(video_wallpaper, "MONITOR", "eDP-1")
@@ -101,7 +101,7 @@ def mpv_runtime_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     on purpose (a Unix socket path is limited to about 100 bytes).
     """
 
-    from src import video_wallpaper
+    from wallpaper_manager import video_wallpaper
 
     directory = Path(tempfile.mkdtemp(prefix="wm-mpv-", dir="/tmp"))
     monkeypatch.setattr(video_wallpaper, "RUNTIME_DIR", directory)
@@ -126,7 +126,7 @@ def mpv_runtime_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 def isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Each test starts with no saved preferences (e.g. "Sound" unchecked)."""
 
-    from src import settings
+    from wallpaper_manager import settings
 
     path = tmp_path / "settings.json"
     monkeypatch.setattr(settings, "SETTINGS_PATH", path)

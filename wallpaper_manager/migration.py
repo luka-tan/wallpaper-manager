@@ -19,7 +19,7 @@ Neither operation moves, renames or deletes files.
 
 Preview the migration without writing anything::
 
-    python -m src.migration --dry-run
+    python -m wallpaper_manager.migration --dry-run
 """
 
 import argparse
@@ -306,7 +306,7 @@ def format_migration_report(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m src.migration",
+        prog="python -m wallpaper_manager.migration",
         description="Import folder-based collections into the SQLite library.",
     )
     parser.add_argument(

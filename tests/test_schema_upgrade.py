@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from src import database
-from src.database import (
+from wallpaper_manager import database
+from wallpaper_manager.database import (
     SCHEMA_VERSION,
     BackupError,
     LibraryDatabase,
     verify_backup,
 )
-from src.migration import main as migration_main
+from wallpaper_manager.migration import main as migration_main
 
 
 def make_v1_database(path: Path) -> Path:

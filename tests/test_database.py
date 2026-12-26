@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from src import config
-from src.database import (
+from wallpaper_manager import config
+from wallpaper_manager.database import (
     MAX_COLLECTION_NAME_LENGTH,
     SCHEMA_VERSION,
     CollectionExistsError,

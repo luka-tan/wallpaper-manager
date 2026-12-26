@@ -17,12 +17,12 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from src import matugen as matugen_module
-from src import video_wallpaper
-from src import wallpaper as wallpaper_module
-from src.matugen import generate_theme, theme_source
-from src.video_wallpaper import SOUND_WATCHER, player_pids, socket_path, stop_videos
-from src.wallpaper import MissingProgramError, apply_wallpaper
+from wallpaper_manager import matugen as matugen_module
+from wallpaper_manager import video_wallpaper
+from wallpaper_manager import wallpaper as wallpaper_module
+from wallpaper_manager.matugen import generate_theme, theme_source
+from wallpaper_manager.video_wallpaper import SOUND_WATCHER, player_pids, socket_path, stop_videos
+from wallpaper_manager.wallpaper import MissingProgramError, apply_wallpaper
 from tests.fake_mpv import FakeMpv
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"

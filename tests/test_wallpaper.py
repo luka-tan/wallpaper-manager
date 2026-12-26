@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from src.database import LibraryDatabase, NotFoundError
-from src.migration import sync_library
-from src.trash import TrashError, TrashedFile, move_to_trash
-from src.wallpaper import (
+from wallpaper_manager.database import LibraryDatabase, NotFoundError
+from wallpaper_manager.migration import sync_library
+from wallpaper_manager.trash import TrashError, TrashedFile, move_to_trash
+from wallpaper_manager.wallpaper import (
     DeletionError,
     InconsistentDeletionError,
     delete_wallpaper_permanently,
@@ -234,7 +234,7 @@ def test_commit_failure_with_occupied_path_reports_trash_location(
         path.write_bytes(b"a new file appeared here")
         return trashed
 
-    with caplog.at_level(logging.ERROR, logger="src.wallpaper"):
+    with caplog.at_level(logging.ERROR, logger="wallpaper_manager.wallpaper"):
         with pytest.raises(InconsistentDeletionError) as caught:
             delete_wallpaper_permanently(db, first.id, trash=trash_then_occupy)
 
@@ -296,7 +296,7 @@ def test_thumbnail_removal_failure_does_not_undo_deletion(
     blocker = thumbnail_path_for(first.path)
     blocker.mkdir(parents=True)
 
-    with caplog.at_level(logging.WARNING, logger="src.wallpaper"):
+    with caplog.at_level(logging.WARNING, logger="wallpaper_manager.wallpaper"):
         delete_wallpaper_permanently(db, first.id, trash=checked_trash(trash_dir))
 
     assert db.get_wallpaper(first.id) is None

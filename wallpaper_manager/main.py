@@ -59,7 +59,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     """Read the app's options; the rest is left to Qt (e.g. -platform)."""
 
     parser = argparse.ArgumentParser(
-        prog="python -m src.main",
+        prog="wallpaper-manager",
         description="Manage your wallpapers and apply them on Hyprland "
         "(still images, animations and videos).",
     )

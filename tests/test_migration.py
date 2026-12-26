@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from src.database import LibraryDatabase
-from src.migration import (
+from wallpaper_manager.database import LibraryDatabase
+from wallpaper_manager.migration import (
     MIGRATION_FLAG,
     main,
     migrate_legacy_folders,
     sync_library,
 )
-from src.wallpaper import UnsupportedFileError, classify_file
+from wallpaper_manager.wallpaper import UnsupportedFileError, classify_file
 
 
 @pytest.fixture

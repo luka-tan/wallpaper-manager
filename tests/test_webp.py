@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from src import wallpaper as wallpaper_module
-from src.database import LibraryDatabase
-from src.migration import sync_library
-from src.wallpaper import (
+from wallpaper_manager import wallpaper as wallpaper_module
+from wallpaper_manager.database import LibraryDatabase
+from wallpaper_manager.migration import sync_library
+from wallpaper_manager.wallpaper import (
     MissingProgramError,
     UnsupportedFileError,
     WebPReadError,
