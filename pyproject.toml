@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "wallpaper-manager"
 version = "0.1.0"
 description = "A wallpaper manager for Hyprland: still images, animations and videos, with Matugen colour themes."
+readme = "README.md"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 dependencies = [
@@ -24,6 +25,10 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9.2"]
+
+[project.urls]
+Homepage = "https://github.com/Atlusi/wallpaper-manager"
+Issues = "https://github.com/Atlusi/wallpaper-manager/issues"
 
 [project.scripts]
 wallpaper-manager = "wallpaper_manager.main:main"
