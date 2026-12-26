@@ -33,7 +33,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 \
             libpulse0 libx11-6 libxext6 libxrandr2 libxrender1 libdrm2 \
-            libva2 libva-drm2
+            libva2 libva-drm2 \
+            ffmpeg
 
       - name: Install the package
         run: python -m pip install ".[dev]"

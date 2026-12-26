@@ -34,6 +34,9 @@ class FakeMpv:
         self.commands: list[list] = []
         self.running = True
         self.pid = next(_pids)
+        # exit() can run from the socket thread (a "quit" command) and from
+        # the test (a signal, the teardown) at the same time.
+        self._exit_lock = threading.Lock()
 
         self.proc_entry = None
         if proc_dir is not None:
@@ -113,11 +116,12 @@ class FakeMpv:
     def exit(self) -> None:
         """The process ends: no more socket, no more /proc entry."""
 
-        self.running = False
-        if self.proc_entry is not None:
-            (self.proc_entry / "cmdline").unlink(missing_ok=True)
-            self.proc_entry.rmdir()
-            self.proc_entry = None
+        with self._exit_lock:
+            self.running = False
+            if self.proc_entry is not None:
+                (self.proc_entry / "cmdline").unlink(missing_ok=True)
+                self.proc_entry.rmdir()
+                self.proc_entry = None
 
     def signal(self, sig: int) -> None:
         import signal

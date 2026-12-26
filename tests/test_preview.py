@@ -420,14 +420,16 @@ def test_recorded_failure_skips_playback(tmp_path: Path, make_preview) -> None:
 
 
 def test_timeout_is_temporary_and_retry_works(
-    tmp_path: Path, make_preview, wait_until
+    tmp_path: Path, make_preview, wait_until, videos_never_load
 ) -> None:
     path = video(tmp_path, "h264.mp4")
     impatient, events = make_preview(timeout_ms=1)
 
-    impatient.show_video(path)
+    with videos_never_load():
+        impatient.show_video(path)
+        assert wait_until(lambda: events.failed)
 
-    assert wait_until(lambda: events.failed)
+
     assert events.failed == [(path, MESSAGE_PREVIEW_TIMEOUT, False)]
     assert not failure_marker_path(path).exists()
     assert impatient.image_label.text().startswith("Preview unavailable")

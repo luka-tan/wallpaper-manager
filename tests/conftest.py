@@ -2,6 +2,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 import pytest
@@ -167,6 +168,26 @@ def wait_until(qapp) -> Waiter:
         return predicate()
 
     return wait
+
+
+@pytest.fixture
+def videos_never_load(monkeypatch: pytest.MonkeyPatch) -> Callable[[], AbstractContextManager]:
+    """Inside ``with videos_never_load():``, no video ever loads, so every
+    time limit runs out.
+
+    A short time limit alone is a race: without a GPU (a CI machine), the
+    software decoder can deliver the first frame before a 1 ms timer fires.
+    """
+
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    @contextmanager
+    def stalled() -> Iterator[None]:
+        with monkeypatch.context() as patch:
+            patch.setattr(QMediaPlayer, "setSource", lambda self, source: None)
+            yield
+
+    return stalled
 
 
 @pytest.fixture

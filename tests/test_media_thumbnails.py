@@ -234,14 +234,16 @@ def test_failure_message_never_blames_a_codec(
 
 
 def test_timeout_is_not_recorded_and_retry_works(
-    tmp_path: Path, make_thumbnailer, wait_until
+    tmp_path: Path, make_thumbnailer, wait_until, videos_never_load
 ) -> None:
     path = video(tmp_path, "h264.mp4")
     impatient, results = make_thumbnailer(timeout_ms=1)
 
-    impatient.request(path)
+    with videos_never_load():
+        impatient.request(path)
+        assert wait_until(lambda: results.count == 1)
 
-    assert wait_until(lambda: results.count == 1)
+
     assert results.failed == [(path, MESSAGE_TIMEOUT, False)]
     assert not failure_marker_path(path).exists()
     assert read_failure_marker(path) is None

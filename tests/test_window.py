@@ -1931,14 +1931,17 @@ def test_timeout_shows_unavailable_and_retries_next_start(
     open_window,
     wait_until,
     monkeypatch: pytest.MonkeyPatch,
+    videos_never_load,
 ) -> None:
     from wallpaper_manager import media
 
     monkeypatch.setattr(media, "VIDEO_THUMBNAIL_TIMEOUT_MS", 1)
-    first = open_window(video_library)
-    card = card_named(first, "h264.mp4")
 
-    assert wait_until(lambda: card.thumbnail.text() == "Preview unavailable")
+    with videos_never_load():
+        first = open_window(video_library)
+        card = card_named(first, "h264.mp4")
+        assert wait_until(lambda: card.thumbnail.text() == "Preview unavailable")
+
     assert "tried again" in card.thumbnail.toolTip()
 
     monkeypatch.setattr(media, "VIDEO_THUMBNAIL_TIMEOUT_MS", 3000)
@@ -2666,8 +2669,13 @@ def assert_panel_is_readable(scroll: PanelScrollArea) -> None:
                 widget.minimumSizeHint().height(), widget.fontMetrics().height()
             )
 
-    # A scroll bar appears exactly when the content does not fit.
-    needs_scrolling = content.minimumSizeHint().height() > viewport.height()
+    # A scroll bar appears exactly when the content does not fit. A label
+    # that wraps (e.g. a long list of collections) needs more height than its
+    # minimum size hint says: Qt uses its height for the current width.
+    needed = max(
+        content.minimumSizeHint().height(), content.heightForWidth(content.width())
+    )
+    needs_scrolling = needed > viewport.height()
     assert scroll.verticalScrollBar().isVisible() is needs_scrolling
 
 
