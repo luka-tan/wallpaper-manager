@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QPoint, QRect, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -2693,6 +2694,22 @@ def assert_reachable(scroll: PanelScrollArea, widget) -> None:
     assert scroll.viewport().rect().contains(inside), widget
 
 
+def assert_apply_is_pinned(window: WallpaperWindow) -> None:
+    """The preview's Apply button is whole, whatever the panel scrolls to."""
+
+    button = window.apply_button
+    panel = window.preview_panel
+    bar = panel_scroll(panel).verticalScrollBar()
+
+    for position in (bar.minimum(), bar.maximum()):
+        bar.setValue(position)
+        settle()
+        assert button.visibleRegion().boundingRect() == button.rect()
+        place = QRect(button.mapTo(panel, QPoint(0, 0)), button.size())
+        assert place.right() == panel.width() - 1 - 16  # border + margin
+        assert place.bottom() == panel.height() - 1 - 16
+
+
 def assert_grid_fits(window: WallpaperWindow) -> None:
     viewport = window.scroll_area.viewport()
     in_grid = [card for card in window.cards if window.grid.indexOf(card) >= 0]
@@ -2738,7 +2755,10 @@ def test_large_window_layout(
     # The narrow-layout buttons are hidden and take no room.
     assert not window.narrow_layout
     assert not window.details_button.isVisible()
+    assert not window.quick_apply_button.isVisible()
     assert not window.back_button.isVisible()
+    assert window.add_button.text() == "+  Add wallpaper"
+    assert_apply_is_pinned(window)
     first = stacked_widgets(panel_scroll(window.preview_panel))[0]
     assert first.text() == "PREVIEW" and first.y() == 20
     header_right = window.add_button.mapTo(window.gallery, QPoint(window.add_button.width(), 0))
@@ -2778,6 +2798,21 @@ def test_texts_show_the_background_of_their_panel(
         assert shown == colour, widget.objectName()
 
 
+def test_panel_scroll_bars_have_no_dark_strip(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    force_size(window, 950, 316)
+    picture = window.grab().toImage()
+
+    for panel in (window.sidebar, window.preview_panel):
+        bar = panel_scroll(panel).verticalScrollBar()
+        assert bar.isVisible()
+        # The bar's outer edge, half-way down: beside the handle.
+        edge = bar.mapTo(window, QPoint(bar.width() - 1, bar.height() // 2))
+        assert picture.pixelColor(edge).name() == "#192224"
+
+
 def test_sidebar_shows_the_version(db: LibraryDatabase, open_window) -> None:
     window = open_window(db)
     texts = [label.text() for label in window.sidebar.findChildren(QLabel)]
@@ -2806,8 +2841,8 @@ def test_short_tile_scrolls_the_panels_instead_of_overlapping(
     right = media.mapTo(preview.viewport(), QPoint(media.width(), 0)).x()
     assert right <= preview.viewport().width()
 
-    for button in (window.favorite_button, window.apply_button):
-        assert_reachable(preview, button)
+    assert_apply_is_pinned(window)
+    assert_reachable(preview, window.favorite_button)
     for button in (
         window.all_button,
         window.favorites_button,
@@ -2841,7 +2876,7 @@ def test_panel_scroll_bar_comes_and_goes_with_the_height(
 ) -> None:
     window = open_window(layout_library)
     preview = panel_scroll(window.preview_panel)
-    margins = QMargins(15, 20, 15, 15)  # as declared in build_preview()
+    margins = QMargins(15, 20, 15, 0)  # as declared in build_preview()
 
     force_size(window, 950, 490)
     assert preview.verticalScrollBar().isVisible()
@@ -2966,14 +3001,18 @@ def test_narrow_window_shows_sidebar_and_gallery(
         window.page_title,
         window.add_button,
         window.details_button,
+        window.quick_apply_button,
         window.search_input,
         window.scroll_area,
     ):
         assert_inside_window(window, widget)
 
     # Header buttons keep their text and do not overlap.
-    assert window.add_button.geometry().right() < window.details_button.geometry().left()
-    for button in (window.add_button, window.details_button):
+    buttons = (window.add_button, window.details_button, window.quick_apply_button)
+    assert window.add_button.text() == "+  Add"
+    for left, right in zip(buttons, buttons[1:]):
+        assert left.geometry().right() < right.geometry().left()
+    for button in buttons:
         assert button.width() >= button.minimumSizeHint().width()
 
     sidebar = panel_scroll(window.sidebar)
@@ -3022,7 +3061,8 @@ def test_details_replaces_the_gallery_with_the_preview(
 
     preview = panel_scroll(window.preview_panel)
     assert_panel_is_readable(preview)
-    for button in (window.back_button, window.favorite_button, window.apply_button):
+    assert_apply_is_pinned(window)
+    for button in (window.back_button, window.favorite_button):
         assert_reachable(preview, button)
     assert window.preview_name.text() == selected.filename
 
@@ -3033,6 +3073,72 @@ def test_details_replaces_the_gallery_with_the_preview(
     assert window.gallery.isVisible() and not window.preview_panel.isVisible()
     assert window.selected_wallpaper.id == selected.id
     assert card_named(window, selected.filename).property("selected") is True
+
+
+def test_quick_apply_works_from_the_narrow_gallery(
+    layout_library: LibraryDatabase, open_window, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = record_applies(monkeypatch)
+    window = open_window(layout_library)
+    window.show()
+    window.resize(614, 312)
+    settle()
+
+    button = window.quick_apply_button
+    assert button.isVisible() and not button.isEnabled()  # nothing selected
+
+    name = window.cards[0].wallpaper.filename
+    window.select_wallpaper(window.cards[0].wallpaper)
+    width = button.width()
+    button.click()
+    settle()
+
+    assert calls == [("apply", name, False), ("theme", name)]
+    assert button.text() == "Done!"
+    assert window.apply_button.text() == "Applied!"
+    # The confirmation leaves the header's other widgets their room.
+    assert abs(button.width() - width) <= 6
+
+    window.select_wallpaper(window.cards[1].wallpaper)
+    assert button.text() == "Apply"
+    window.clear_preview()
+    assert not button.isEnabled()
+
+
+@pytest.mark.parametrize("size", [(1150, 720), (614, 312)])
+def test_double_click_applies_the_card(
+    layout_library: LibraryDatabase, open_window, monkeypatch: pytest.MonkeyPatch, size
+) -> None:
+    calls = record_applies(monkeypatch)
+    window = open_window(layout_library)
+    show_at(window, *size)
+    card = window.cards[1]
+    name = card.wallpaper.filename
+
+    QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+    assert calls == []  # one click only selects
+
+    QTest.mouseDClick(card, Qt.MouseButton.RightButton)
+    assert calls == []
+
+    QTest.mouseDClick(card, Qt.MouseButton.LeftButton)
+    assert calls == [("apply", name, False), ("theme", name)]
+    assert window.selected_wallpaper.id == card.wallpaper.id
+    assert window.apply_button.text() == "Applied!"
+
+
+def test_double_click_does_not_reload_the_preview(
+    media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = record_applies(monkeypatch)
+    card = card_named(media_window, "loop.gif")
+
+    QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+    movie = media_window.preview.movie
+    QTest.mouseDClick(card, Qt.MouseButton.LeftButton)
+
+    assert calls == [("apply", "loop.gif", False), ("theme", "loop.gif")]
+    assert media_window.preview.movie is movie
 
 
 def test_details_needs_a_selection(layout_library: LibraryDatabase, open_window) -> None:

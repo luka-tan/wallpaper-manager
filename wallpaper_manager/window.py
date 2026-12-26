@@ -65,6 +65,13 @@ WIDE_LAYOUT_MIN_WIDTH = 755
 # column + margins). Hyprland can still impose less; then Qt cuts the edges.
 MINIMUM_WINDOW_SIZE = (520, 300)
 
+# The gallery's header. A narrow window also shows "Details" and "Apply"
+# there, so the texts and the gaps are shorter.
+ADD_TEXT = "+  Add wallpaper"
+ADD_TEXT_NARROW = "+  Add"
+HEADER_SPACING = 18
+HEADER_SPACING_NARROW = 8
+
 APPLY_UNAVAILABLE_TIP = (
     "This kind of wallpaper cannot be applied."
 )
@@ -211,6 +218,7 @@ class ElidedButton(QPushButton):
 
 class WallpaperCard(QFrame):
     clicked = Signal(object)  # emits the card's Wallpaper
+    double_clicked = Signal(object)  # emits the card's Wallpaper
     menu_requested = Signal(object, QPoint)  # Wallpaper, global position
 
     def __init__(self, wallpaper: Wallpaper):
@@ -372,6 +380,12 @@ class WallpaperCard(QFrame):
 
         super().mousePressEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        # Not passed on: Qt would handle it as one more press, and select the
+        # card (reloading its preview) again.
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self.wallpaper)
+
     def contextMenuEvent(self, event):
         self.menu_requested.emit(self.wallpaper, event.globalPos())
 
@@ -416,8 +430,13 @@ class PanelScrollArea(QScrollArea):
         self.widget().layout().setContentsMargins(left, top, right, bottom)
 
 
-def side_panel(name: str, width: int, content: QWidget, margins) -> QFrame:
-    """A styled fixed-width frame whose content scrolls vertically."""
+def side_panel(
+    name: str, width: int, content: QWidget, margins, footer: QWidget | None = None
+) -> QFrame:
+    """A styled fixed-width frame whose content scrolls vertically.
+
+    ``footer`` stays visible below the scrolling content.
+    """
 
     frame = QFrame()
     frame.setObjectName(name)
@@ -426,7 +445,18 @@ def side_panel(name: str, width: int, content: QWidget, margins) -> QFrame:
     layout = QVBoxLayout(frame)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(0)
-    layout.addWidget(PanelScrollArea(content, margins))
+
+    if footer is None:
+        layout.addWidget(PanelScrollArea(content, margins))
+        return frame
+
+    # The footer takes over the content's bottom margin.
+    left, top, right, bottom = margins
+    layout.addWidget(PanelScrollArea(content, (left, top, right, 0)), 1)
+    footer_layout = QVBoxLayout()
+    footer_layout.setContentsMargins(left, content.layout().spacing(), right, bottom)
+    footer_layout.addWidget(footer)
+    layout.addLayout(footer_layout)
 
     return frame
 
@@ -666,7 +696,8 @@ class WallpaperWindow(QWidget):
                 font-size: 11px;
             }
 
-            QPushButton#ApplyButton {
+            QPushButton#ApplyButton,
+            QPushButton#QuickApplyButton {
                 background-color: #80d4dc;
                 color: #111719;
                 border: none;
@@ -675,11 +706,18 @@ class WallpaperWindow(QWidget):
                 font-weight: bold;
             }
 
-            QPushButton#ApplyButton:hover {
+            /* As tall as the other header buttons (9px + their border). */
+            QPushButton#QuickApplyButton {
+                padding: 10px 14px;
+            }
+
+            QPushButton#ApplyButton:hover,
+            QPushButton#QuickApplyButton:hover {
                 background-color: #a1e5eb;
             }
 
-            QPushButton#ApplyButton:disabled {
+            QPushButton#ApplyButton:disabled,
+            QPushButton#QuickApplyButton:disabled {
                 background-color: #354346;
                 color: #899393;
             }
@@ -855,7 +893,8 @@ class WallpaperWindow(QWidget):
                their frame keeps its background and border. */
             QScrollArea#PanelScroll,
             QWidget#PanelViewport,
-            QWidget#PanelContent {
+            QWidget#PanelContent,
+            QScrollArea#PanelScroll QWidget#qt_scrollarea_vcontainer {
                 background: transparent;
                 border: none;
             }
@@ -1165,7 +1204,7 @@ class WallpaperWindow(QWidget):
 
         header.addLayout(title_container, 1)
 
-        self.add_button = QPushButton("+  Add wallpaper")
+        self.add_button = QPushButton(ADD_TEXT)
         self.add_button.setObjectName("AddButton")
         self.add_button.setToolTip(
             "Copy images, animations (GIF, WebP) or videos into the library"
@@ -1182,6 +1221,14 @@ class WallpaperWindow(QWidget):
         self.details_button.clicked.connect(self.show_details)
         header.addWidget(self.details_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        self.quick_apply_button = QPushButton("Apply")
+        self.quick_apply_button.setObjectName("QuickApplyButton")
+        self.quick_apply_button.setEnabled(False)
+        self.quick_apply_button.setVisible(False)
+        self.quick_apply_button.clicked.connect(self.apply_selected)
+        header.addWidget(self.quick_apply_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.header = header
         layout.addLayout(header)
 
         # Search
@@ -1296,9 +1343,11 @@ class WallpaperWindow(QWidget):
         layout.addStretch()
         layout.addWidget(self.favorite_button)
         layout.addWidget(self.sound_check)
-        layout.addWidget(self.apply_button)
 
-        self.preview_panel = side_panel("Preview", 285, content, (15, 20, 15, 15))
+        # The Apply button stays in view when the panel is too short.
+        self.preview_panel = side_panel(
+            "Preview", 285, content, (15, 20, 15, 15), footer=self.apply_button
+        )
         return self.preview_panel
 
     # --------------------------------------------------
@@ -1332,6 +1381,7 @@ class WallpaperWindow(QWidget):
         for wallpaper in wallpapers:
             card = WallpaperCard(wallpaper)
             card.clicked.connect(self.select_wallpaper)
+            card.double_clicked.connect(self.apply_from_card)
             card.menu_requested.connect(self.show_card_menu)
 
             self.cards.append(card)
@@ -1553,7 +1603,7 @@ class WallpaperWindow(QWidget):
         """Show the panels that fit the window's width.
 
         Wide: sidebar, gallery and preview side by side (unchanged layout).
-        Narrow: sidebar and gallery, with a "Details" button; or, after
+        Narrow: sidebar and gallery, with "Details" and "Apply" buttons; or, after
         "Details", sidebar and preview, with a "Back to gallery" button.
         Hiding the preview pauses a GIF or video (MediaPreview.hideEvent);
         showing it again resumes playback.
@@ -1577,6 +1627,11 @@ class WallpaperWindow(QWidget):
         self.gallery.setVisible(not details)
         self.preview_panel.setVisible(not self.narrow_layout or details)
         self.details_button.setVisible(self.narrow_layout and not details)
+        self.quick_apply_button.setVisible(self.narrow_layout and not details)
+        self.add_button.setText(ADD_TEXT_NARROW if self.narrow_layout else ADD_TEXT)
+        self.header.setSpacing(
+            HEADER_SPACING_NARROW if self.narrow_layout else HEADER_SPACING
+        )
         self.back_button.setVisible(details)
 
     def show_details(self):
@@ -1636,8 +1691,7 @@ class WallpaperWindow(QWidget):
         self.format_label.setText("Format —")
         self.size_label.setText("File size —")
         self.collections_label.setText("Collections —")
-        self.apply_button.setEnabled(False)
-        self.apply_button.setToolTip("")
+        self.update_apply_buttons()
         self.sound_check.setVisible(False)
         self.update_favorite_button()
         self.details_button.setEnabled(False)
@@ -1645,6 +1699,21 @@ class WallpaperWindow(QWidget):
         # Nothing is selected any more: the preview has nothing to show.
         if self.showing_details:
             self.show_gallery()
+
+    def update_apply_buttons(self, applied: bool = False):
+        """Update the preview's Apply button and the narrow header's."""
+
+        wallpaper = self.selected_wallpaper
+        applicable = wallpaper is not None and can_apply(wallpaper)
+        tip = "" if wallpaper is None or applicable else APPLY_UNAVAILABLE_TIP
+
+        self.apply_button.setText("Applied!" if applied else "Apply wallpaper")
+        # "Done!" is as wide as "Apply": the header does not move.
+        self.quick_apply_button.setText("Done!" if applied else "Apply")
+
+        for button in (self.apply_button, self.quick_apply_button):
+            button.setEnabled(applicable)
+            button.setToolTip(tip)
 
     def update_favorite_button(self):
         """Reflect the selected wallpaper's favorite state in the preview."""
@@ -1724,10 +1793,7 @@ class WallpaperWindow(QWidget):
         self.update_favorite_button()
         self.details_button.setEnabled(True)
 
-        applicable = can_apply(wallpaper)
-        self.apply_button.setEnabled(applicable)
-        self.apply_button.setText("Apply wallpaper")
-        self.apply_button.setToolTip("" if applicable else APPLY_UNAVAILABLE_TIP)
+        self.update_apply_buttons()
         self.sound_check.setVisible(wallpaper.type == "video")
 
     def is_selected_path(self, path) -> bool:
@@ -1805,11 +1871,11 @@ class WallpaperWindow(QWidget):
         )
             return
 
-        self.apply_button.setText("Applied!")
+        self.update_apply_buttons(applied=True)
 
     def on_sound_toggled(self, checked: bool):
         # The running video keeps its mode until the next Apply.
-        self.apply_button.setText("Apply wallpaper")
+        self.update_apply_buttons()
 
         try:
             settings.set_value(settings.VIDEO_SOUND, checked)
@@ -1944,6 +2010,15 @@ class WallpaperWindow(QWidget):
         self.show_feedback(
             "Added to favorites" if favorite else "Removed from favorites"
         )
+
+    def apply_from_card(self, wallpaper: Wallpaper):
+        """Double-click: the first click has already selected the card."""
+
+        if (
+            self.selected_wallpaper is not None
+            and self.selected_wallpaper.id == wallpaper.id
+        ):
+            self.apply_selected()
 
     def apply_from_menu(self, wallpaper: Wallpaper):
         self.select_wallpaper(wallpaper)

@@ -4,6 +4,8 @@ A desktop app for Hyprland that keeps your wallpapers in one library and
 applies them in one click: still images, animations and videos. It can also
 generate a colour theme from the wallpaper with Matugen.
 
+![The gallery, with the selected wallpaper's preview](docs/screenshot.png)
+
 ## Features
 
 - A gallery of your wallpapers with thumbnails, search, favorites and
@@ -56,8 +58,8 @@ wallpaper-manager
 
 ## Usage
 
-Select a wallpaper in the gallery and click **Apply wallpaper**, or
-right-click it for more actions: favorites, collections, delete.
+Double-click a wallpaper to apply it, or select it and click **Apply
+wallpaper**. Right-click it for more actions: favorites, collections, delete.
 Use **Add wallpaper** to copy files into the library.
 
 The library lives in your wallpaper folder:
