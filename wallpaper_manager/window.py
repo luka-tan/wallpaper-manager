@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QStyleOptionButton,
 )
 
-from . import dialogs, settings
+from . import __version__, dialogs, settings
 from .config import WALLPAPER_DIR
 from .importer import import_files
 from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
@@ -507,6 +507,20 @@ class WallpaperWindow(QWidget):
                 border-radius: 14px;
             }
 
+            /* Panels and cards are lighter than the window: what lies on
+               them must not paint the QWidget background above. (Not every
+               QLabel: tooltips and loading thumbnails need their own.) */
+            QLabel#AppTitle,
+            QLabel#SectionLabel,
+            QLabel#Subtitle,
+            QLabel#CardName,
+            QLabel#PreviewName,
+            QLabel#Metadata,
+            QCheckBox#SoundCheck,
+            QStackedWidget {
+                background-color: transparent;
+            }
+
             QLabel#AppTitle {
                 font-size: 17px;
                 font-weight: bold;
@@ -885,7 +899,7 @@ class WallpaperWindow(QWidget):
             self.create_new_collection
         )
 
-        version = QLabel("Personal project\nLinux desktop")
+        version = QLabel(f"Version {__version__}")
         version.setObjectName("Subtitle")
 
         layout.addWidget(title)

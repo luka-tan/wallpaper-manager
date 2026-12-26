@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wallpaper-manager"
-version = "0.1.0"
+dynamic = ["version"]
 description = "A wallpaper manager for Hyprland: still images, animations and videos, with Matugen colour themes."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -35,6 +35,9 @@ wallpaper-manager = "wallpaper_manager.main:main"
 
 [tool.setuptools]
 packages = ["wallpaper_manager"]
+
+[tool.setuptools.dynamic]
+version = { attr = "wallpaper_manager.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

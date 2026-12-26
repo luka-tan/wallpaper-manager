@@ -8,9 +8,15 @@ from pathlib import Path
 import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QPoint, QRect, Qt
-from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QLabel,
+    QPushButton,
+    QWidget,
+)
 
-from wallpaper_manager import dialogs
+from wallpaper_manager import __version__, dialogs
 from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
 from wallpaper_manager.window import PanelScrollArea, WallpaperCard, WallpaperWindow
 
@@ -2740,6 +2746,43 @@ def test_large_window_layout(
         window.gallery, QPoint(window.search_input.width(), 0)
     )
     assert header_right.x() == search_right.x()
+
+
+def test_texts_show_the_background_of_their_panel(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    """No text is drawn on a rectangle of the window's (darker) colour."""
+
+    window = open_window(layout_library)
+    show_at(window, 1250, 800)
+    window.sound_check.show()  # normally only for videos
+    settle()
+
+    panel, selected_card = "#192224", "#202d2f"
+    expected = [
+        (widget, panel)
+        for side in (window.sidebar, window.preview_panel)
+        for widget in stacked_widgets(panel_scroll(side))
+        if isinstance(widget, (QLabel, QCheckBox))
+    ]
+    assert window.sound_check in [widget for widget, _ in expected]
+    expected.append((window.preview, panel))  # outside its rounded corners
+    expected.append((window.cards[0].name, selected_card))
+
+    picture = window.grab().toImage()
+
+    for widget, colour in expected:
+        # The top right corner: no text reaches it.
+        corner = widget.mapTo(window, QPoint(widget.width() - 1, 0))
+        shown = picture.pixelColor(corner).name()
+        assert shown == colour, widget.objectName()
+
+
+def test_sidebar_shows_the_version(db: LibraryDatabase, open_window) -> None:
+    window = open_window(db)
+    texts = [label.text() for label in window.sidebar.findChildren(QLabel)]
+
+    assert f"Version {__version__}" in texts
 
 
 def test_short_tile_scrolls_the_panels_instead_of_overlapping(
