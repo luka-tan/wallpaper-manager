@@ -5,11 +5,15 @@ Unreadable or missing settings are not an error: the defaults apply.
 
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 from .config import SETTINGS_PATH
 
 VIDEO_SOUND = "video_sound"
+
+# The last wallpaper applied, restored at login ("--restore").
+LAST_WALLPAPER = "last_wallpaper"
 
 
 def load_settings() -> dict[str, Any]:
@@ -36,3 +40,24 @@ def set_value(key: str, value: Any) -> None:
     temporary = SETTINGS_PATH.with_suffix(".tmp")
     temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, SETTINGS_PATH)
+
+
+def remember_wallpaper(path: Path, sound: bool) -> None:
+    """Save the wallpaper just applied, for "--restore"."""
+
+    set_value(LAST_WALLPAPER, {"path": str(path), "sound": sound})
+
+
+def last_wallpaper() -> tuple[Path, bool] | None:
+    """The last wallpaper applied and its sound setting, if any was saved."""
+
+    saved = load_settings().get(LAST_WALLPAPER)
+
+    if not isinstance(saved, dict):
+        return None
+
+    path, sound = saved.get("path"), saved.get("sound", False)
+    if not isinstance(path, str) or not path or not isinstance(sound, bool):
+        return None
+
+    return Path(path), sound

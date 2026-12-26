@@ -40,6 +40,9 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
 # What mpvpaper printed when it was last started (shown when it fails).
 MPVPAPER_LOG_PATH = Path.home() / ".cache" / "wallpaper-manager" / "mpvpaper.log"
 
+# What "--restore" did at the last login (nobody sees its output otherwise).
+RESTORE_LOG_PATH = Path.home() / ".cache" / "wallpaper-manager" / "restore.log"
+
 THUMBNAIL_SIZE = (320, 200)
 
 MONITOR = "eDP-1"

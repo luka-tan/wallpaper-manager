@@ -1759,11 +1759,13 @@ class WallpaperWindow(QWidget):
             return
 
         path = self.selected_wallpaper.path
+        # Only a video has sound.
+        sound = self.selected_wallpaper.type == "video" and self.sound_check.isChecked()
 
         try:
             # awww and mpvpaper may take a few seconds.
             with wait_cursor():
-                apply_wallpaper(path, sound=self.sound_check.isChecked())
+                apply_wallpaper(path, sound=sound)
         except Exception as error:
             QMessageBox.critical(
             self,
@@ -1771,6 +1773,12 @@ class WallpaperWindow(QWidget):
             str(error),
         )
             return
+
+        # Restored at login by "--restore", even if the theme fails below.
+        try:
+            settings.remember_wallpaper(path, sound)
+        except OSError as error:
+            logger.warning("Could not save the applied wallpaper: %s", error)
 
         try:
             with wait_cursor():
