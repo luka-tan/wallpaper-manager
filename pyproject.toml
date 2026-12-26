@@ -27,8 +27,8 @@ classifiers = [
 dev = ["pytest>=9.2"]
 
 [project.urls]
-Homepage = "https://github.com/Atlusi/wallpaper-manager"
-Issues = "https://github.com/Atlusi/wallpaper-manager/issues"
+Homepage = "https://github.com/luka-tan/wallpaper-manager"
+Issues = "https://github.com/luka-tan/wallpaper-manager/issues"
 
 [project.scripts]
 wallpaper-manager = "wallpaper_manager.main:main"

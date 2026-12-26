@@ -45,7 +45,7 @@ apply them.
 With [pipx](https://pipx.pypa.io/):
 
 ```sh
-pipx install git+https://github.com/Atlusi/wallpaper-manager.git
+pipx install git+https://github.com/luka-tan/wallpaper-manager.git
 ```
 
 Then run:
@@ -126,7 +126,7 @@ An invalid file or setting is reported in the log and ignored.
 ## Development
 
 ```sh
-git clone https://github.com/Atlusi/wallpaper-manager.git
+git clone https://github.com/luka-tan/wallpaper-manager.git
 cd wallpaper-manager
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"
