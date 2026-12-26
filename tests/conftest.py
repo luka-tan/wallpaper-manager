@@ -88,6 +88,18 @@ def mpv_runtime_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory = Path(tempfile.mkdtemp(prefix="wm-mpv-", dir="/tmp"))
     monkeypatch.setattr(video_wallpaper, "RUNTIME_DIR", directory)
     monkeypatch.setattr(video_wallpaper, "MPVPAPER_LOG_PATH", directory / "mpvpaper.log")
+    # Players are found in /proc and stopped by signal: tests only ever see
+    # an empty fake /proc (test_video_wallpaper.py adds fake processes), and
+    # signals would only go to them.
+    (directory / "proc").mkdir()
+    monkeypatch.setattr(video_wallpaper, "PROC_DIR", directory / "proc")
+
+    def refuse_signal(pid, sig):
+        raise AssertionError(f"a test tried to signal process {pid}")
+
+    monkeypatch.setattr(video_wallpaper, "send_signal", refuse_signal)
+    # No Hyprland event socket: sound is refused unless a test provides one.
+    monkeypatch.setattr(video_wallpaper, "hyprland_events_socket", lambda: None)
     yield directory
     shutil.rmtree(directory, ignore_errors=True)
 

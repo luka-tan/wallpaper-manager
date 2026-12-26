@@ -1,16 +1,17 @@
 """Video wallpapers with mpvpaper (Phase 5b), and their Matugen theme.
 
 No real program runs. subprocess.run is replaced by a fake that, when asked
-to start mpvpaper, starts a FakeMpv instead: a thread answering mpv's JSON
-IPC protocol on a real Unix socket (in conftest's throwaway directory).
+to start mpvpaper, starts a FakeMpv instead (tests/fake_mpv.py): a thread
+answering mpv's JSON IPC protocol on a real Unix socket, listed in a fake
+/proc directory (all in conftest's throwaway directory). Signals go to the
+fakes, never to real processes.
 """
 
 import io
-import json
 import shutil
-import socket
+import signal
 import subprocess
-import threading
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,124 +21,79 @@ from src import matugen as matugen_module
 from src import video_wallpaper
 from src import wallpaper as wallpaper_module
 from src.matugen import generate_theme, theme_source
-from src.video_wallpaper import socket_path, stop_videos
+from src.video_wallpaper import SOUND_WATCHER, player_pids, socket_path, stop_videos
 from src.wallpaper import MissingProgramError, apply_wallpaper
+from tests.fake_mpv import FakeMpv
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
 
-
-class FakeMpv:
-    """Answers like mpv's IPC server, one connection at a time."""
-
-    def __init__(self, path: Path, video: str, unplayable: set[str]) -> None:
-        self.path = path
-        self.current = video
-        self.unplayable = unplayable
-        self.commands: list[list] = []
-        self.running = True
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server.bind(str(path))
-        self.server.listen()
-        self.server.settimeout(0.05)
-        self.thread = threading.Thread(target=self.serve, daemon=True)
-        self.thread.start()
-
-    def serve(self) -> None:
-        while self.running:
-            try:
-                connection, _ = self.server.accept()
-            except TimeoutError:
-                continue
-            with connection:
-                self.handle(connection)
-        self.server.close()
-        self.path.unlink(missing_ok=True)
-
-    def handle(self, connection: socket.socket) -> None:
-        connection.settimeout(1)
-        data = b""
-        while b"\n" not in data:
-            chunk = connection.recv(4096)
-            if not chunk:
-                return
-            data += chunk
-
-        request = json.loads(data.split(b"\n")[0])
-        command = request["command"]
-        self.commands.append(command)
-
-        # mpv sends events on the same socket, before or after replies.
-        connection.sendall(b'{"event":"playback-restart"}\n')
-        reply = {**self.answer(command), "request_id": request["request_id"]}
-        connection.sendall(json.dumps(reply).encode() + b"\n")
-
-        if command == ["quit"]:
-            self.running = False
-
-    def answer(self, command: list) -> dict:
-        ok = {"error": "success", "data": None}
-
-        match command:
-            case ["get_property", "pid"]:
-                return {**ok, "data": 4242}
-            case ["get_property", "path"]:
-                return {**ok, "data": self.current}
-            case ["get_property", "video-params"]:
-                if Path(self.current).name in self.unplayable:
-                    return {"error": "property unavailable"}
-                return {**ok, "data": {"w": 64, "h": 40}}
-            case ["loadfile", video, "replace"]:
-                self.current = video
-                return ok
-            case ["quit"]:
-                return ok
-
-        return {"error": "invalid parameter"}
-
-    def stop(self) -> None:
-        self.running = False
-        self.thread.join(timeout=2)
+# What the real mpvpaper prints on every start (not the reason of a failure).
+STARTUP_NOISE = (
+    "Cannot load libcuda.so.1\n"
+    "\x1b[0;33m[!] hyprpaper is running. This may block mpvpaper from being seen.\x1b[0m\n"
+)
 
 
 class FakeSession:
-    """subprocess.run for mpvpaper, awww, hyprctl and matugen."""
+    """subprocess.run for setsid (mpvpaper, the sound watcher), awww, hyprctl;
+    send_signal for the fake players."""
 
-    def __init__(self) -> None:
+    def __init__(self, proc_dir: Path) -> None:
+        self.proc_dir = proc_dir
         self.installed = {"mpvpaper"}
         self.unplayable: set[str] = set()
         self.start_error = ""
         self.players: list[FakeMpv] = []
         self.calls: list[list[str]] = []
         self.launch_options: list[dict] = []
+        self.signals: list[tuple[int, int]] = []
 
     def run(self, command, **kwargs):
         self.calls.append(command)
 
         match command:
-            case ["mpvpaper", *_]:
+            case ["setsid", "-f", "mpvpaper", *_]:
                 self.launch_options.append(kwargs)
                 return self.launch(command, kwargs["stdout"])
+            case ["setsid", "-f", _, "-I", _, _]:  # the sound watcher
+                return subprocess.CompletedProcess(command, 0)
             case ["awww", "kill"] | ["hyprctl", *_]:
                 return subprocess.CompletedProcess(command, 0, "", "")
 
         raise AssertionError(f"unexpected command: {command}")
 
     def launch(self, command: list[str], log: io.TextIOBase):
+        log.write(STARTUP_NOISE)
         if self.start_error:
-            log.write(f"{self.start_error}\n")
-            return subprocess.CompletedProcess(command, 1)
+            # setsid has already forked: its own exit status says nothing.
+            log.write(f"\x1b[1;31m[-] {self.start_error}\n\x1b[0m\n")
+            return subprocess.CompletedProcess(command, 0)
 
         options = command[command.index("-o") + 1].split()
         server = next(o.split("=", 1)[1] for o in options if o.startswith("input-ipc-server="))
         video = command[-1]
         if Path(video).name in self.unplayable:
-            log.write("[ffmpeg/demuxer] Failed to recognize file format.\n")
-        self.players.append(FakeMpv(Path(server), video, self.unplayable))
+            log.write("Failed to recognize file format.\n")
+        self.players.append(
+            FakeMpv(Path(server), video, self.unplayable, self.proc_dir, command[2:])
+        )
         return subprocess.CompletedProcess(command, 0)
+
+    def kill(self, pid: int, sig: int) -> None:
+        self.signals.append((pid, sig))
+        for player in self.players:
+            if player.pid == pid:
+                player.signal(sig)
+                return
+        raise ProcessLookupError(pid)
 
     @property
     def launches(self) -> list[list[str]]:
-        return [c for c in self.calls if c[0] == "mpvpaper"]
+        return [c for c in self.calls if c[:3] == ["setsid", "-f", "mpvpaper"]]
+
+    @property
+    def watcher_starts(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:2] == ["setsid", "-f"] and c[2] != "mpvpaper"]
 
     def stop(self) -> None:
         for player in self.players:
@@ -145,13 +101,25 @@ class FakeSession:
 
 
 @pytest.fixture
-def session(monkeypatch: pytest.MonkeyPatch) -> FakeSession:
-    fake = FakeSession()
+def hyprland_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "socket2.sock"
+    path.touch()
+    monkeypatch.setattr(video_wallpaper, "hyprland_events_socket", lambda: path)
+    return path
+
+
+@pytest.fixture
+def session(
+    monkeypatch: pytest.MonkeyPatch, mpv_runtime_dir: Path, hyprland_events: Path
+) -> FakeSession:
+    fake = FakeSession(mpv_runtime_dir / "proc")
     monkeypatch.setattr(wallpaper_module.subprocess, "run", fake.run)
+    monkeypatch.setattr(video_wallpaper, "send_signal", fake.kill)
     monkeypatch.setattr(
         wallpaper_module, "program_installed", lambda name: name in fake.installed
     )
     monkeypatch.setattr(video_wallpaper, "VIDEO_START_TIMEOUT", 0.5)
+    monkeypatch.setattr(video_wallpaper, "STOP_TIMEOUT", 0.2)
     yield fake
     fake.stop()
 
@@ -160,8 +128,20 @@ def copy_video(tmp_path: Path, name: str = "h264.mp4", as_name: str | None = Non
     return Path(shutil.copy(FIXTURES / name, tmp_path / (as_name or name))).resolve()
 
 
-MUTED = "loop-file=inf hwdec=auto-safe input-ipc-server={} no-audio"
-WITH_SOUND = "loop-file=inf hwdec=auto-safe input-ipc-server={}"
+def options(sound: bool) -> str:
+    base = (
+        f"loop-file=inf hwdec=auto-safe input-ipc-server={socket_path(sound)} "
+        "quiet msg-level=all=warn"
+    )
+    return base if sound else base + " no-audio"
+
+
+def mpvpaper(video: Path, sound: bool) -> list[str]:
+    return ["setsid", "-f", "mpvpaper", "-p", "-o", options(sound), "eDP-1", str(video)]
+
+
+def watcher(sound_socket: Path) -> list[str]:
+    return ["setsid", "-f", sys.executable, "-I", str(SOUND_WATCHER), str(sound_socket)]
 
 
 # --------------------------------------------------
@@ -177,25 +157,34 @@ def test_video_starts_mpvpaper_without_sound(
 
     assert apply_wallpaper(video) is True
 
-    assert session.launches == [[
-        "mpvpaper", "-f", "-p",
-        "-o", MUTED.format(socket_path(False)),
-        "eDP-1", str(video),
-    ]]
+    assert session.launches == [mpvpaper(video, sound=False)]
+    assert session.watcher_starts == []  # nothing to pause for
 
 
-def test_video_with_sound_pauses_whenever_a_window_is_active(
+def test_video_with_sound_starts_the_window_watcher(
     tmp_path: Path, session: FakeSession
 ) -> None:
     video = copy_video(tmp_path)
 
     apply_wallpaper(video, sound=True)
 
-    assert session.launches == [[
-        "mpvpaper", "-f", "-p", "-a", "ACTIVE",
-        "-o", WITH_SOUND.format(socket_path(True)),
-        "eDP-1", str(video),
-    ]]
+    # mpvpaper 1.9 has no "-a ACTIVE": the watcher pauses for windows.
+    assert session.launches == [mpvpaper(video, sound=True)]
+    assert session.watcher_starts == [watcher(socket_path(True))]
+    assert session.calls.index(session.launches[0]) < session.calls.index(
+        session.watcher_starts[0]
+    )
+
+
+def test_sound_without_hyprland_events_is_refused(
+    tmp_path: Path, session: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(video_wallpaper, "hyprland_events_socket", lambda: None)
+
+    with pytest.raises(RuntimeError, match="Uncheck Sound"):
+        apply_wallpaper(copy_video(tmp_path), sound=True)
+
+    assert session.calls == []  # never plays sound it could not pause
 
 
 def test_mpvpaper_is_detached_with_its_output_in_a_log_file(
@@ -221,26 +210,36 @@ def test_missing_mpvpaper_is_reported_without_running_anything(
     assert session.calls == []
 
 
-def test_mpvpaper_that_fails_to_start_is_reported_with_its_log(
+def test_mpvpaper_error_reaches_the_message_without_noise(
     tmp_path: Path, session: FakeSession
 ) -> None:
-    session.start_error = "Error: output eDP-1 not found"
+    # What happened on this machine with "-a ACTIVE": mpvpaper refused it,
+    # and only "setsid -f" (not mpvpaper's own -f) kept that message.
+    session.start_error = "Neither FULL or MAX was selected for the auto-mode"
 
-    with pytest.raises(RuntimeError, match="(?s)did not start.*output eDP-1 not found"):
+    with pytest.raises(RuntimeError) as error:
         apply_wallpaper(copy_video(tmp_path))
 
+    message = str(error.value)
+    assert message == (
+        "mpvpaper could not play this video.\n\n"
+        "[-] Neither FULL or MAX was selected for the auto-mode"
+    )
 
-def test_unplayable_video_is_reported_and_its_player_stopped(
+
+def test_unplayable_video_is_reported_and_its_stuck_player_killed(
     tmp_path: Path, session: FakeSession
 ) -> None:
     session.unplayable.add("broken.mp4")
-    video = copy_video(tmp_path, as_name="broken.mp4")
 
-    with pytest.raises(RuntimeError, match="(?s)could not play this video.*file format"):
-        apply_wallpaper(video)
+    with pytest.raises(RuntimeError) as error:
+        apply_wallpaper(copy_video(tmp_path, as_name="broken.mp4"))
 
+    assert str(error.value).endswith("Failed to recognize file format.")
     player = session.players[0]
-    assert player.commands[-1] == ["quit"]  # no idle player left on screen
+    # It answered neither "quit" nor SIGTERM: SIGKILL ended it.
+    assert session.signals == [(player.pid, signal.SIGTERM), (player.pid, signal.SIGKILL)]
+    assert player_pids(socket_path(False)) == []
 
 
 # --------------------------------------------------
@@ -263,6 +262,17 @@ def test_next_video_is_loaded_into_the_running_player(
     assert player.current == str(second) and player.running
 
 
+def test_next_video_with_sound_keeps_a_watcher(
+    tmp_path: Path, session: FakeSession
+) -> None:
+    apply_wallpaper(copy_video(tmp_path, "h264.mp4"), sound=True)
+    apply_wallpaper(copy_video(tmp_path, "vp9.webm"), sound=True)
+
+    # Started again each time: a watcher already running exits at once.
+    assert session.watcher_starts == [watcher(socket_path(True))] * 2
+    assert len(session.launches) == 1
+
+
 def test_switching_sound_on_restarts_in_the_other_mode(
     tmp_path: Path, session: FakeSession
 ) -> None:
@@ -275,9 +285,10 @@ def test_switching_sound_on_restarts_in_the_other_mode(
     assert len(session.launches) == 2
     assert with_sound.running
     assert not muted.running and muted.commands[-1] == ["quit"]
+    assert session.signals == []  # "quit" was enough
 
 
-def test_failed_switch_stops_the_player(tmp_path: Path, session: FakeSession) -> None:
+def test_failed_switch_kills_the_stuck_player(tmp_path: Path, session: FakeSession) -> None:
     session.unplayable.add("broken.mp4")
     apply_wallpaper(copy_video(tmp_path))
 
@@ -285,6 +296,60 @@ def test_failed_switch_stops_the_player(tmp_path: Path, session: FakeSession) ->
         apply_wallpaper(copy_video(tmp_path, as_name="broken.mp4"))
 
     assert not session.players[0].running
+    assert player_pids(socket_path(False)) == []
+
+
+# --------------------------------------------------
+# Stopping: only the app's own players
+# --------------------------------------------------
+
+
+def fake_process(proc_dir: Path, pid: int, argv: list[str]) -> None:
+    (proc_dir / str(pid)).mkdir()
+    (proc_dir / str(pid) / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
+
+
+def test_only_the_apps_players_are_found(mpv_runtime_dir: Path) -> None:
+    proc = mpv_runtime_dir / "proc"
+    ours = socket_path(False)
+    fake_process(proc, 101, ["mpvpaper", "-p", "-o", f"loop-file=inf input-ipc-server={ours}", "eDP-1", "a.mp4"])
+    fake_process(proc, 102, ["/usr/bin/mpvpaper", "-o", f"input-ipc-server={ours} no-audio", "eDP-1", "b.mp4"])
+    # The user's own mpvpaper, the sound watcher (it names the socket too)
+    # and an editor opening the socket path are none of the app's players.
+    fake_process(proc, 201, ["mpvpaper", "-o", "input-ipc-server=/tmp/mine.sock", "eDP-1", "c.mp4"])
+    fake_process(proc, 202, [sys.executable, "-I", str(SOUND_WATCHER), str(ours)])
+    fake_process(proc, 203, ["nano", f"input-ipc-server={ours}"])
+    (proc / "self").mkdir()
+
+    assert sorted(player_pids(ours)) == [101, 102]
+
+
+def test_player_left_by_an_earlier_session_is_stopped(
+    session: FakeSession, mpv_runtime_dir: Path
+) -> None:
+    # Its socket is gone (no "quit" possible), its process is still there.
+    leftover = FakeMpv(
+        mpv_runtime_dir / "old.sock", "/videos/old.mp4", set(), mpv_runtime_dir / "proc",
+        ["mpvpaper", "-p", "-o", f"input-ipc-server={socket_path(False)}", "eDP-1", "old.mp4"],
+    )
+    session.players.append(leftover)
+
+    stop_videos()
+
+    assert session.signals == [(leftover.pid, signal.SIGTERM)]
+    assert player_pids(socket_path(False)) == []
+
+
+def test_stopping_videos_when_none_plays_is_harmless(session: FakeSession) -> None:
+    stop_videos()
+
+    assert session.signals == []
+
+
+def test_tests_never_reach_the_session(mpv_runtime_dir: Path) -> None:
+    assert socket_path(False).parent == mpv_runtime_dir
+    assert socket_path(True).parent == mpv_runtime_dir
+    assert video_wallpaper.PROC_DIR == mpv_runtime_dir / "proc"
 
 
 # --------------------------------------------------
@@ -298,7 +363,7 @@ def test_video_stops_awww_once_it_plays(tmp_path: Path, session: FakeSession) ->
     apply_wallpaper(copy_video(tmp_path))
 
     assert session.calls[-1] == ["awww", "kill"]
-    assert session.calls[0][0] == "mpvpaper"
+    assert session.calls[0][:3] == ["setsid", "-f", "mpvpaper"]
 
 
 def test_still_image_stops_the_video_after_hyprpaper(
@@ -321,9 +386,7 @@ def test_animation_stops_the_video_after_awww(
     player = session.players[0]
 
     shown = []
-    monkeypatch.setattr(
-        wallpaper_module, "start_awww_daemon", lambda: None
-    )
+    monkeypatch.setattr(wallpaper_module, "start_awww_daemon", lambda: None)
     session.installed.update({"awww", "awww-daemon"})
     real_run = session.run
 
@@ -339,15 +402,6 @@ def test_animation_stops_the_video_after_awww(
 
     assert shown == [True]
     assert not player.running
-
-
-def test_stopping_videos_when_none_plays_is_harmless() -> None:
-    stop_videos()  # no socket in conftest's directory: nothing to reach
-
-
-def test_tests_never_reach_the_session_socket(mpv_runtime_dir: Path) -> None:
-    assert socket_path(False).parent == mpv_runtime_dir
-    assert socket_path(True).parent == mpv_runtime_dir
 
 
 # --------------------------------------------------
