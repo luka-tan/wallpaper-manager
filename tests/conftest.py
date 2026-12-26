@@ -13,6 +13,8 @@ import pytest
 _SANDBOX = Path(tempfile.mkdtemp(prefix="wallpaper-manager-tests-"))
 os.environ["HOME"] = str(_SANDBOX)
 os.environ["XDG_DATA_HOME"] = str(_SANDBOX / ".local" / "share")
+# The user's config.toml (monitor, wallpaper folder) is never read.
+os.environ["XDG_CONFIG_HOME"] = str(_SANDBOX / ".config")
 # Qt's Trash code requires the data directory to exist (it always does in a
 # real session); without it, QFile.moveToTrash() fails.
 (_SANDBOX / ".local" / "share").mkdir(parents=True)
@@ -72,6 +74,22 @@ def no_real_awww(monkeypatch: pytest.MonkeyPatch) -> None:
     from src import wallpaper
 
     monkeypatch.setattr(wallpaper, "program_installed", lambda name: False)
+
+
+@pytest.fixture(autouse=True)
+def one_monitor_no_matugen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests target one fixed monitor, and never run the real Matugen.
+
+    With no monitor configured, the app asks Hyprland for every monitor;
+    tests of that patch MONITOR back to None. Matugen would change the real
+    desktop theme: tests of it patch matugen_installed() and subprocess.run.
+    """
+
+    from src import matugen, video_wallpaper, wallpaper
+
+    monkeypatch.setattr(wallpaper, "MONITOR", "eDP-1")
+    monkeypatch.setattr(video_wallpaper, "MONITOR", "eDP-1")
+    monkeypatch.setattr(matugen, "matugen_installed", lambda: False)
 
 
 @pytest.fixture(autouse=True)

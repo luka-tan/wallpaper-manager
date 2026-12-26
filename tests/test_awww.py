@@ -270,6 +270,7 @@ def test_matugen_receives_the_first_frame(
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(matugen_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(matugen_module, "matugen_installed", lambda: True)
 
     assert generate_theme(make_animation(tmp_path / "loop.gif")) is True
 

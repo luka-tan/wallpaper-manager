@@ -1,3 +1,4 @@
+import logging
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,6 +10,13 @@ from .config import ANIMATION_FRAME_PATH, VIDEO_FORMATS
 # Where in a video the theme's frame is taken: past a possible fade-in from
 # black. A shorter video gives its first frame.
 VIDEO_FRAME_SECONDS = 1
+
+
+logger = logging.getLogger(__name__)
+
+
+def matugen_installed() -> bool:
+    return shutil.which("matugen") is not None
 
 
 def ffmpeg_installed() -> bool:
@@ -84,10 +92,19 @@ def theme_source(wallpaper: Path) -> Path:
 
 
 def generate_theme(wallpaper: Path) -> bool:
+    """Generate the Matugen colour theme of this wallpaper.
+
+    Matugen is optional: without it, nothing happens and False is returned.
+    """
+
     wallpaper = wallpaper.expanduser().resolve()
 
     if not wallpaper.is_file():
         raise FileNotFoundError(f"Wallpaper not found: {wallpaper}")
+
+    if not matugen_installed():
+        logger.info("Matugen is not installed: no colour theme generated.")
+        return False
 
     command = [
         "matugen",

@@ -448,6 +448,7 @@ def ffmpeg(monkeypatch: pytest.MonkeyPatch, frame_path: Path) -> FakeFfmpeg:
     fake = FakeFfmpeg()
     monkeypatch.setattr(matugen_module.subprocess, "run", fake.run)
     monkeypatch.setattr(matugen_module, "ffmpeg_installed", lambda: True)
+    monkeypatch.setattr(matugen_module, "matugen_installed", lambda: True)
     return fake
 
 

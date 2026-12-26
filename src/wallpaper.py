@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 import shutil
 import subprocess
@@ -350,25 +351,50 @@ def apply_wallpaper(path: Path, *, sound: bool = False) -> bool:
     return True
 
 
-def apply_still_image(path: Path) -> None:
-    """Show a still image with hyprpaper, then close any awww animation."""
+def target_monitors() -> list[str]:
+    """The configured monitor, or every monitor Hyprland knows."""
 
-    command = [
-        "hyprctl",
-        "hyprpaper",
-        "wallpaper",
-        f"{MONITOR}, {path}, {WALLPAPER_MODE}",
-    ]
+    if MONITOR:
+        return [MONITOR]
 
     result = subprocess.run(
-        command,
+        ["hyprctl", "monitors", "-j"],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=5,
     )
 
     if result.returncode != 0:
-        raise RuntimeError(result.stderr or result.stdout)
+        raise RuntimeError(
+            f"Could not list the monitors: {result.stderr.strip() or result.stdout.strip()}"
+        )
+
+    try:
+        names = [monitor["name"] for monitor in json.loads(result.stdout)]
+    except (ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("Could not read the monitor list from hyprctl.") from error
+
+    if not names:
+        raise RuntimeError("Hyprland reports no monitor.")
+
+    return names
+
+
+def apply_still_image(path: Path) -> None:
+    """Show a still image with hyprpaper, then close any awww animation."""
+
+    # hyprpaper has no "every monitor" request (an empty monitor name is
+    # silently ignored): each monitor gets its own.
+    for monitor in target_monitors():
+        result = subprocess.run(
+            ["hyprctl", "hyprpaper", "wallpaper", f"{monitor}, {path}, {WALLPAPER_MODE}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr or result.stdout)
 
     # awww and mpvpaper draw above hyprpaper: while one runs, the image
     # hyprpaper just received stays hidden behind it. Stopping them afterwards
@@ -419,8 +445,11 @@ def apply_animation(path: Path) -> None:
 
     start_awww_daemon()
 
+    # Without --outputs, awww shows it on every monitor.
+    outputs = ["--outputs", MONITOR] if MONITOR else []
+
     result = subprocess.run(
-        ["awww", "img", "--outputs", MONITOR, "--resize", "crop", str(path)],
+        ["awww", "img", *outputs, "--resize", "crop", str(path)],
         capture_output=True,
         text=True,
         timeout=AWWW_IMAGE_TIMEOUT,

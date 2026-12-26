@@ -181,11 +181,11 @@ def mpvpaper_command(path: Path, sound: bool) -> list[str]:
 
     # "setsid -f", not mpvpaper's own "-f": that one detaches before checking
     # its options and loses everything it prints afterwards, errors included.
-    # -p: pause when the wallpaper is hidden.
+    # -p: pause when the wallpaper is hidden. "ALL": every monitor.
     return [
         "setsid", "-f", "mpvpaper", "-p",
         "-o", " ".join(options),
-        MONITOR, str(path),
+        MONITOR or "ALL", str(path),
     ]
 
 

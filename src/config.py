@@ -2,6 +2,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from . import user_config
+
 
 def _xdg_data_home() -> Path:
     """Return $XDG_DATA_HOME, or ~/.local/share when unset or invalid.
@@ -9,15 +11,17 @@ def _xdg_data_home() -> Path:
     The XDG Base Directory spec says relative values must be ignored.
     """
 
-    value = os.environ.get("XDG_DATA_HOME", "")
-
-    if value and Path(value).is_absolute():
-        return Path(value)
-
-    return Path.home() / ".local" / "share"
+    return user_config.xdg_dir("XDG_DATA_HOME", Path.home() / ".local" / "share")
 
 
-WALLPAPER_DIR = Path.home() / "Pictures" / "Wallpapers"
+CONFIG_HOME = user_config.xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config")
+
+# The optional user configuration file (see user_config.py).
+CONFIG_PATH = CONFIG_HOME / "wallpaper-manager" / "config.toml"
+
+_user_config = user_config.load(CONFIG_PATH)
+
+WALLPAPER_DIR = user_config.wallpaper_dir(_user_config, Path.home(), CONFIG_HOME)
 
 # Application data (the SQLite library) lives apart from the wallpaper files.
 DATA_DIR = _xdg_data_home() / "wallpaper-manager"
@@ -45,7 +49,8 @@ RESTORE_LOG_PATH = Path.home() / ".cache" / "wallpaper-manager" / "restore.log"
 
 THUMBNAIL_SIZE = (320, 200)
 
-MONITOR = "eDP-1"
+# The one monitor wallpapers are applied on, or None for every monitor.
+MONITOR = user_config.monitor(_user_config)
 
 WALLPAPER_MODE = "cover"
 
