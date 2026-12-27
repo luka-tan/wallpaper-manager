@@ -35,6 +35,7 @@ from .wallpaper import (
     delete_wallpaper_permanently,
     get_wallpapers,
 )
+from .viewer import Viewer
 from .widgets import ElidedLabel, elide, restyle
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,15 @@ OVERLAY_BELOW = 900
 FOLD_BELOW = 700
 # A narrower gallery has the search on a second row.
 COMPACT_HEADER_BELOW = 720
+
+VIEWER_KEYS = {
+    Qt.Key.Key_Left,
+    Qt.Key.Key_Right,
+    Qt.Key.Key_Up,
+    Qt.Key.Key_Down,
+    Qt.Key.Key_Home,
+    Qt.Key.Key_End,
+}
 
 # Hyprland can still impose less; then Qt cuts the edges.
 MINIMUM_WINDOW_SIZE = (520, 300)
@@ -113,6 +123,8 @@ class WallpaperWindow(QWidget):
         # The details panel opens with a click and stays open until closed; the
         # arrow keys only change what it shows.
         self.panel_open = False
+        # The large preview covers the window.
+        self.viewing = False
         # Folded sidebar: shown over the gallery on demand.
         self.sidebar_open = False
 
@@ -144,10 +156,18 @@ class WallpaperWindow(QWidget):
         self.details.favorite_requested.connect(self.toggle_selected_favorite)
         self.details.apply_requested.connect(self.apply_selected)
         self.details.collections_requested.connect(self.edit_selected_collections)
+        self.details.preview_requested.connect(self.open_viewer)
         self.details.preview.failed.connect(self.on_preview_failed)
         # Remembered between launches
         self.details.sound_check.setChecked(settings.get_bool(settings.VIDEO_SOUND))
         self.details.sound_check.toggled.connect(self.on_sound_toggled)
+
+        self.viewer = Viewer(self.grid, self)
+        self.viewer.close_requested.connect(self.close_viewer)
+        self.viewer.apply_requested.connect(self.apply_selected)
+        self.viewer.favorite_requested.connect(self.toggle_selected_favorite)
+        self.viewer.wallpaper_chosen.connect(self.follow_selection)
+        self.viewer.preview.failed.connect(self.on_preview_failed)
 
         self.apply_colors(self.colors)
 
@@ -163,6 +183,7 @@ class WallpaperWindow(QWidget):
         self.icons.put(self.collection_button, "more", colors.text)
         self.sidebar.apply_colors(colors, self.icons)
         self.details.apply_colors(colors, self.icons)
+        self.viewer.apply_colors(colors, self.icons)
         self.grid.set_colors(colors)
 
     # --------------------------------------------------
@@ -579,6 +600,7 @@ class WallpaperWindow(QWidget):
         self.preview_timer.stop()
         QApplication.instance().removeEventFilter(self)
         self.details.preview.shutdown()
+        self.viewer.preview.shutdown()
         self.grid.stop()
 
         super().closeEvent(event)
@@ -691,7 +713,7 @@ class WallpaperWindow(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
 
-        if hasattr(self, "details"):  # the UI is built
+        if hasattr(self, "viewer"):  # the UI is built
             self.update_layout()
 
     def update_layout(self):
@@ -712,6 +734,7 @@ class WallpaperWindow(QWidget):
             self.panel_open
             and self.selected_wallpaper is not None
             and not self.sidebar_open
+            and not self.viewing
         )
 
         left = 0 if folded else sidebar.WIDTH
@@ -725,6 +748,9 @@ class WallpaperWindow(QWidget):
         restyle(self.sidebar, "overlay", folded)
         restyle(self.details, "overlay", overlay)
 
+        self.viewer.setGeometry(0, 0, width, height)
+        self.gallery.setVisible(not self.viewing)
+
         self.status_bar.set_panel(panel, details.WIDTH if panel and overlay else 0)
 
         # Qt would give the focus of a hidden panel to any widget, such as the
@@ -734,16 +760,21 @@ class WallpaperWindow(QWidget):
             side
             for side, shown in (
                 (self.details, panel),
-                (self.sidebar, not folded or self.sidebar_open),
+                (self.sidebar, (not folded or self.sidebar_open) and not self.viewing),
+                (self.viewer, self.viewing),
             )
             if not shown
         ]
-        if any(side.isAncestorOf(focused) for side in hidden if focused is not None):
+        if focused is not None and any(
+            side is focused or side.isAncestorOf(focused) for side in hidden
+        ):
             self.focus_gallery()
 
         self.details.setVisible(self.details not in hidden)
         self.sidebar.setVisible(self.sidebar not in hidden)
         self.sidebar.raise_()
+        self.viewer.setVisible(self.viewing)
+        self.viewer.raise_()
         self.menu_button.setVisible(folded)
         self.quick_apply_button.setVisible(
             self.selected_wallpaper is not None and not panel
@@ -775,6 +806,61 @@ class WallpaperWindow(QWidget):
         self.grid.show_selected()
         self.focus_gallery()
 
+    def open_viewer(self):
+        """Show the selected wallpaper as large as the window allows."""
+
+        if self.viewing or not self.settle_selection():
+            return
+
+        self.details.clear()  # never two videos at once
+        self.sidebar_open = False
+        self.viewing = True
+        self.update_layout()
+        self.viewer.setFocus()
+        self.follow_selection(self.selected_wallpaper)
+
+    def close_viewer(self):
+        """Back to the gallery, on the wallpaper seen last."""
+
+        self.settle_selection()  # an arrow key may just have been pressed
+        self.viewing = False
+        self.viewer.clear()
+        self.update_layout()
+
+        if self.selected_wallpaper is not None:
+            self.follow_selection(self.selected_wallpaper)
+
+        self.grid.show_selected()
+        self.focus_gallery()
+
+    def browse_viewer(self, key: int, held: bool):
+        """Go to another wallpaper of the gallery with the arrow keys."""
+
+        items = self.grid.shown_wallpapers()
+        current = self.grid.selected_wallpaper()
+        position = next(
+            (i for i, item in enumerate(items) if item.id == current.id), -1
+        ) if current is not None else -1
+        target = {
+            Qt.Key.Key_Left: max(0, position - 1),
+            Qt.Key.Key_Up: max(0, position - 1),
+            Qt.Key.Key_Home: 0,
+            Qt.Key.Key_End: len(items) - 1,
+        }.get(key, min(len(items) - 1, position + 1))
+
+        if not items or target == position:
+            return
+
+        if held:
+            # Only thumbnails, until the key is released or rests.
+            self.grid.select(items[target].id)
+            self.viewer.show_wallpaper(
+                items[target], items, self.grid.thumbnail(items[target]), load=False
+            )
+            self.preview_timer.start()
+        else:
+            self.follow_selection(items[target])
+
     def toggle_sidebar(self):
         self.sidebar_open = not self.sidebar_open
         self.update_layout()
@@ -795,9 +881,15 @@ class WallpaperWindow(QWidget):
 
         if event.key() == Qt.Key.Key_Escape:
             self.go_back()
-        elif event.text() == "/":  # whatever the keyboard's layout
+        elif self.viewing and event.key() in VIEWER_KEYS and not modifiers:
+            self.browse_viewer(event.key(), event.isAutoRepeat())
+        elif event.text() == "/" and not self.viewing:  # whatever the keyboard's layout
             self.start_search()
-        elif modifiers or event.isAutoRepeat() or not self.grid.hasFocus():
+        elif (
+            modifiers
+            or event.isAutoRepeat()
+            or not (self.viewing or self.grid.hasFocus())
+        ):
             super().keyPressEvent(event)
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self.settle_selection():
@@ -805,6 +897,11 @@ class WallpaperWindow(QWidget):
         elif event.key() == Qt.Key.Key_F:
             if self.settle_selection():
                 self.toggle_selected_favorite()
+        elif event.key() == Qt.Key.Key_Space:
+            if self.viewing:
+                self.close_viewer()
+            else:
+                self.open_viewer()
         else:
             super().keyPressEvent(event)
 
@@ -815,7 +912,9 @@ class WallpaperWindow(QWidget):
             self.preview_browsed_wallpaper()
 
         return self.selected_wallpaper is not None and (
-            self.details.isVisible() or self.grid.selectionModel().hasSelection()
+            self.details.isVisible()
+            or self.viewing
+            or self.grid.selectionModel().hasSelection()
         )
 
     def start_search(self):
@@ -828,6 +927,8 @@ class WallpaperWindow(QWidget):
 
         if self.search_input.hasFocus():
             self.focus_gallery()  # leaves the search without closing anything
+        elif self.viewing:
+            self.close_viewer()
         elif self.sidebar_open:
             self.fold_sidebar()
         elif self.panel_open:
@@ -850,6 +951,8 @@ class WallpaperWindow(QWidget):
 
         self.selected_wallpaper = None
         self.panel_open = False
+        self.viewing = False
+        self.viewer.clear()
         self.preview_timer.stop()
         self.grid.select(None)
         self.details.clear()
@@ -867,7 +970,13 @@ class WallpaperWindow(QWidget):
         # "Done!" is as wide as "Apply": the header does not move.
         self.quick_apply_button.setText("Done!" if applied else "Apply")
 
-        for button in (self.details.apply_button, self.quick_apply_button):
+        self.viewer.apply_button.setText("Applied!" if applied else "Apply · Enter")
+
+        for button in (
+            self.details.apply_button,
+            self.quick_apply_button,
+            self.viewer.apply_button,
+        ):
             button.setEnabled(applicable)
             button.setToolTip(tip)
 
@@ -967,7 +1076,11 @@ class WallpaperWindow(QWidget):
         self.update_apply_buttons()
         self.update_layout()
 
-        if self.panel_open:
+        if self.viewing:
+            self.viewer.show_wallpaper(
+                wallpaper, self.grid.shown_wallpapers(), self.grid.thumbnail(wallpaper)
+            )
+        elif self.panel_open:
             self.details.show_wallpaper(
                 wallpaper, file_size, self.grid.loader.peek(wallpaper)
             )
@@ -1160,6 +1273,7 @@ class WallpaperWindow(QWidget):
         ):
             self.selected_wallpaper = updated
             self.details.set_favorite(updated.is_favorite)
+            self.viewer.set_favorite(updated.is_favorite)
 
         self.update_counts()
         self.show_feedback(

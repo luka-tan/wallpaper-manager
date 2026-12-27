@@ -169,10 +169,17 @@ class WallpaperDelegate(QStyledItemDelegate):
         self._paint_name(painter, option, image, wallpaper, selected or hovered)
         painter.restore()
 
+    def _pixels(self, scale: float) -> QSize:
+        rect = self.image_rect(QRect(QPoint(0, 0), self.cell))
+        return QSize(round(rect.width() * scale), round(rect.height() * scale))
+
+    def thumbnail(self, wallpaper: Wallpaper, scale: float) -> QPixmap | None:
+        return self._loader.get(wallpaper, self._pixels(scale), RADIUS * scale)
+
     def _paint_image(self, painter, option, rect: QRect, wallpaper) -> None:
         scale = painter.device().devicePixelRatioF()
-        size = QSize(round(rect.width() * scale), round(rect.height() * scale))
-        pixmap = self._loader.get(wallpaper, size, RADIUS * scale)
+        size = self._pixels(scale)
+        pixmap = self.thumbnail(wallpaper, scale)
 
         if pixmap is not None:
             # Only stretched for a moment, while the right size is loading.
@@ -389,6 +396,11 @@ class WallpaperGrid(QListView):
         self._restore_selection()
         self.doItemsLayout()  # now, so that the scroll range is known
         self.verticalScrollBar().setValue(position)
+
+    def thumbnail(self, wallpaper: Wallpaper) -> QPixmap | None:
+        """What the gallery shows for this wallpaper, loaded if needed."""
+
+        return self._delegate.thumbnail(wallpaper, self.devicePixelRatioF())
 
     # Selection
 

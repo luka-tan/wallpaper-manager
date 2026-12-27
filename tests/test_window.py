@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from wallpaper_manager import __version__, dialogs, settings, theme
 from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
+from wallpaper_manager.viewer import Viewer
 from wallpaper_manager.wallpaper import type_badge_text
 from wallpaper_manager.widgets import PanelScrollArea
 from wallpaper_manager.window import WallpaperWindow
@@ -3264,7 +3265,7 @@ def shown_hints(window: WallpaperWindow) -> list[str]:
 
 def test_reminders_follow_the_panel(keyboard) -> None:
     window, _ = keyboard
-    always = ["← → Browse", "Enter Apply", "F Favorite", "/ Search"]
+    always = ["← → Browse", "Enter Apply", "Space Preview", "F Favorite", "/ Search"]
     assert shown_hints(window) == always
     cards(window)[0].click()
     assert shown_hints(window) == [*always, "Esc Close panel"]
@@ -3298,6 +3299,272 @@ def test_status_bar_fits(
             assert not first.geometry().intersects(second.geometry())
         if message == "Added to favorites":
             assert bar.message_label.displayed_text() == message
+
+
+# --------------------------------------------------
+# Large preview
+# --------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def wide_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Viewer, "screen_size", lambda self: QSize(1280, 720))
+
+
+SPACE = (Qt.Key.Key_Space, " ")
+
+
+def players_and_movies(window: WallpaperWindow) -> list:
+    return [
+        item
+        for preview in (window.details.preview, window.viewer.preview)
+        for item in (preview.player, preview.movie)
+        if item is not None
+    ]
+
+
+def test_space_opens_and_closes_the_preview(keyboard) -> None:
+    window, _ = keyboard
+    press(window, *SPACE)
+    assert not window.viewer.isVisible()  # nothing selected
+
+    card = cards(window)[3]
+    card.click()
+    press(window, *SPACE)
+    settle()
+    viewer = window.viewer
+    assert viewer.isVisible() and viewer.geometry() == window.rect()
+    assert viewer.name_label.text() == "wall-03"
+    assert viewer.info_label.text() == "64 × 40 · PNG · 4 of 12"
+    assert not any(w.isVisible() for w in (window.gallery, window.sidebar, window.details))
+
+    press(window, *SPACE, repeat=True)  # key held down
+    assert viewer.isVisible()
+    press(window, *SPACE)
+    settle()
+    assert not viewer.isVisible()
+    assert window.details.isVisible() and window.gallery.isVisible()
+    assert window.grid.hasFocus() and card.selected
+
+
+def test_escape_closes_the_preview_then_the_panel(keyboard) -> None:
+    window, _ = keyboard
+    cards(window)[0].click()
+    press(window, *SPACE)
+
+    press(window, Qt.Key.Key_Escape)
+    assert not window.viewer.isVisible() and window.details.isVisible()
+    press(window, Qt.Key.Key_Escape)
+    assert not window.details.isVisible()
+
+    # A closed panel stays closed.
+    press(window, *SPACE)
+    press(window, Qt.Key.Key_Escape)
+    assert not window.details.isVisible()
+
+
+def test_browsing_in_the_preview(keyboard) -> None:
+    window, _ = keyboard
+    cards(window)[0].click()
+    window.search_input.setText("wall-0")  # 10 of the 12
+    window.grid.setFocus()
+    press(window, *SPACE)
+
+    seen = []
+    for key in (
+        Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Down, Qt.Key.Key_Up,
+        Qt.Key.Key_End, Qt.Key.Key_Right, Qt.Key.Key_Home,
+    ):
+        press(window, key)
+        seen.append(window.viewer.info_label.text().rsplit(" · ")[-1])
+        assert window.selected_wallpaper == window.viewer.wallpaper
+    assert seen == [f"{i} of 10" for i in (1, 2, 3, 2, 10, 10, 1)]
+
+    press(window, Qt.Key.Key_End)
+    press(window, Qt.Key.Key_Escape)
+    settle()
+    last = card_named(window, "wall-09.png")
+    assert last.selected
+    assert window.details.name_label.text() == "wall-09.png"
+    assert window.grid.viewport().rect().contains(last.rect)
+
+
+def test_an_arrow_held_down_only_loads_the_last_one(
+    keyboard, wait_until, monkeypatch
+) -> None:
+    window, calls = keyboard
+    cards(window)[0].click()
+    press(window, *SPACE)
+    loaded = []
+    real = window.viewer.preview.show_image
+    monkeypatch.setattr(
+        window.viewer.preview, "show_image",
+        lambda path, *more: loaded.append(path.name) or real(path, *more),
+    )
+
+    for _ in range(5):
+        press(window, Qt.Key.Key_Right, repeat=True)
+    assert window.viewer.name_label.text() == "wall-05"
+    assert loaded == []
+    assert wait_until(lambda: loaded)
+    assert loaded == ["wall-05.png"]
+
+    # Enter does not wait.
+    press(window, Qt.Key.Key_Right, repeat=True)
+    press(window, Qt.Key.Key_Return, "\r")
+    assert calls[0] == ("apply", "wall-06.png", False)
+
+
+def test_acting_in_the_preview(keyboard, layout_library: LibraryDatabase) -> None:
+    window, calls = keyboard
+    card = cards(window)[2]
+    card.click()
+    press(window, *SPACE)
+    viewer = window.viewer
+
+    press(window, Qt.Key.Key_F, "f")
+    assert layout_library.get_wallpaper(card.id).is_favorite
+    assert viewer.favorite_button.toolTip() == "Remove from favorites (F)"
+
+    QTest.mouseClick(viewer.apply_button, Qt.MouseButton.LeftButton)
+    assert calls == [("apply", "wall-02.png", False), ("theme", "wall-02.png")]
+    assert viewer.apply_button.text() == "Applied!"
+
+    press(window, Qt.Key.Key_Slash, "/")
+    assert viewer.isVisible() and viewer.hasFocus()
+
+    # Space closes: the button just clicked does not get it.
+    press(window, *SPACE)
+    assert not viewer.isVisible() and len(calls) == 2
+
+
+def test_mouse_ways_in_and_around(keyboard, wait_until) -> None:
+    window, _ = keyboard
+    cards(window)[0].click()
+    assert wait_until(lambda: not window.double_click_timer.isActive())
+    QTest.mouseClick(window.details.preview, Qt.MouseButton.LeftButton)
+    settle()
+    viewer = window.viewer
+    assert viewer.isVisible() and viewer.hasFocus()
+
+    strip = viewer.strip
+    assert strip.items()[0].filename == "wall-00.png"
+    QTest.mouseClick(strip, Qt.MouseButton.LeftButton, pos=strip.rect_of(2).center())
+    assert viewer.name_label.text() == "wall-02"
+
+    QTest.mouseClick(viewer.close_button, Qt.MouseButton.LeftButton)
+    assert not viewer.isVisible()
+
+
+def test_unfavorite_in_the_favorites_preview_goes_back(keyboard) -> None:
+    window, _ = keyboard
+    window.select_favorites()
+    cards(window)[0].click()
+    press(window, *SPACE)
+
+    press(window, Qt.Key.Key_F, "f")
+
+    assert not window.viewer.isVisible() and window.gallery.isVisible()
+    assert empty_message(window) == "No favorites yet"
+    assert window.focusWidget() is window
+
+
+def test_file_deleted_before_the_preview_shows_it(keyboard) -> None:
+    window, _ = keyboard
+    cards(window)[0].click()
+    press(window, *SPACE)
+    cards(window)[1].wallpaper.path.unlink()
+
+    press(window, Qt.Key.Key_Right)
+
+    assert not window.viewer.isVisible()
+    assert window.status_bar.message() == "File not found: wall-01.png"
+
+
+def test_only_one_thing_plays_at_a_time(
+    narrow_media_library: LibraryDatabase, open_window, wait_until
+) -> None:
+    window = open_window(narrow_media_library)
+    show_unselected(window, 1280, 720)
+    window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
+    viewer = window.viewer
+
+    window.open_viewer()
+    assert players_and_movies(window) == [viewer.preview.player]
+    assert wait_until(lambda: viewer.preview.is_playing_video)
+    assert viewer.info_label.text().startswith("128 × 72 · MP4 · ")
+    assert viewer.preview.player.audioOutput() is None
+
+    press(window, Qt.Key.Key_Right)  # loop.gif
+    movie = viewer.preview.movie
+    assert players_and_movies(window) == [movie]
+    assert movie.scaledSize().width() >= viewer.preview.width()
+    assert movie.scaledSize().height() >= viewer.preview.height()
+
+    window.close_viewer()
+    assert players_and_movies(window) == [window.details.preview.movie]
+
+    window.close_panel()
+    window.open_viewer()
+    window.close_viewer()
+    assert players_and_movies(window) == []
+
+
+@pytest.mark.parametrize("screen", [(1280, 720), (720, 1280), (2560, 1080)])
+@pytest.mark.parametrize(
+    ("width", "height"), [(1440, 900), (1280, 720), (850, 640), (617, 642), *NARROW_SIZES]
+)
+def test_preview_layout(
+    layout_library: LibraryDatabase, open_window, monkeypatch, wait_until,
+    width: int, height: int, screen: tuple[int, int],
+) -> None:
+    """The frame has the screen's shape, and nothing lies over it."""
+
+    monkeypatch.setattr(Viewer, "screen_size", lambda self: QSize(*screen))
+    window = open_window(layout_library)
+    show_at(window, width, height)
+    window.open_viewer()
+    settle()
+    viewer = window.viewer
+    frame = viewer.preview.geometry()
+
+    assert abs(frame.width() / frame.height() - screen[0] / screen[1]) < 0.02
+    parts = [
+        part
+        for part in (
+            viewer.name_label, viewer.info_label, viewer.hint_label,
+            viewer.close_button, viewer.bar, viewer.preview,
+        )
+        if part.isVisible()
+    ]
+    for part in parts:
+        assert viewer.rect().contains(part.geometry()), part
+    for first, second in combinations(parts, 2):
+        assert not first.geometry().intersects(second.geometry()), (first, second)
+    for button in (viewer.apply_button, viewer.favorite_button):
+        assert button.visibleRegion().boundingRect() == button.rect()
+    assert viewer.apply_button.width() >= viewer.apply_button.sizeHint().width()
+    assert viewer.strip.isVisible() is (height >= 420)
+    assert viewer.name_label.width() >= 100
+
+    # The image is read again at the new size.
+    window.resize(width + 100, height + 60)
+    settle()
+    picture = viewer.preview.image_label
+    assert wait_until(lambda: picture.pixmap().size() == viewer.preview.size())
+
+
+@pytest.mark.parametrize(("current", "first"), [(0, 0), (5, 3), (11, 7)])
+def test_strip_keeps_the_current_wallpaper_in_the_middle(
+    layout_library: LibraryDatabase, open_window, current: int, first: int
+) -> None:
+    window = open_window(layout_library)
+    items = [card.wallpaper for card in cards(window)]
+    strip = window.viewer.strip
+
+    strip.show_items(items, current, 5 * 106)
+
+    assert strip.items() == items[first:first + 5]
 
 
 # --------------------------------------------------

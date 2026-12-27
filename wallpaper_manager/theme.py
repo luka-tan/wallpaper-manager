@@ -198,6 +198,17 @@ QWidget {
     font-size: 13px;
 }
 
+QFrame#Viewer {
+    background-color: $background;
+    border: none;
+}
+
+QFrame#ViewerBar {
+    background-color: $surface;
+    border: none;
+    border-radius: 18px;
+}
+
 QFrame#Sidebar,
 QFrame#Details {
     background-color: $surface;

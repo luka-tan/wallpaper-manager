@@ -62,7 +62,7 @@ from .thumbnails import read_picture, rounded_picture, to_qimage
 
 logger = logging.getLogger(__name__)
 
-PREVIEW_SIZE = QSize(280, 158)  # 16:9, filled like the desktop
+PREVIEW_SIZE = QSize(280, 158)  # 16:9; see also set_size()
 RADIUS = 10
 VIDEO_START_TIMEOUT_MS = 3000
 UNAVAILABLE_TEXT = "Preview unavailable"
@@ -98,6 +98,7 @@ def _is_animated(path: Path) -> bool:
 class MediaPreview(QStackedWidget):
     video_started = Signal(Path, VideoInfo)  # first frame of a video shown
     failed = Signal(Path, str, bool)  # path, message, definitive
+    clicked = Signal()
 
     _image_ready = Signal(int, object)  # request, QImage or None (worker thread)
 
@@ -176,6 +177,34 @@ class MediaPreview(QStackedWidget):
         self.image_label.setToolTip(tooltip)
         self.setCurrentWidget(self.image_label)
 
+    def show_placeholder(self, picture: QPixmap | None) -> None:
+        """Show a thumbnail, or nothing, instead of a wallpaper."""
+
+        self.show_message("")
+
+        if picture is not None:
+            self._show_picture(self._rounded(picture.toImage()))
+
+    def set_size(self, size: QSize) -> None:
+        """Change the size; what is shown keeps filling it."""
+
+        if size == self.size():
+            return
+
+        self.setFixedSize(size)
+
+        if self._movie is not None:
+            self._movie.setScaledSize(self._filling(self._movie_size))
+        elif self._image_path is not None and self.currentWidget() is self.image_label:
+            self._request += 1
+            self._read_in_background(self._image_path)
+
+    def _filling(self, size: QSize) -> QSize:
+        return size.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+
+    def _read_in_background(self, path: Path) -> None:
+        self._worker.submit(self._read_image, self._request, path, self._pixels())
+
     def show_image(self, path: Path, placeholder: QPixmap | None = None) -> QSize | None:
         """Show a still image; return its full size, or None if unreadable.
 
@@ -202,11 +231,11 @@ class MediaPreview(QStackedWidget):
                 self._show_picture(self._rounded(placeholder.toImage()))
 
         self.setCurrentWidget(self.image_label)
-        self._worker.submit(self._read_image, self._request, path, self._pixels())
+        self._read_in_background(path)
         return size
 
     def _pixels(self) -> QSize:
-        return (PREVIEW_SIZE.toSizeF() * self.devicePixelRatioF()).toSize()
+        return (self.size().toSizeF() * self.devicePixelRatioF()).toSize()
 
     def _rounded(self, image: QImage) -> QImage:
         return rounded_picture(image, self._pixels(), RADIUS * self.devicePixelRatioF())
@@ -264,9 +293,7 @@ class MediaPreview(QStackedWidget):
             return None
 
         movie.setCacheMode(QMovie.CacheMode.CacheNone)  # frames read as needed
-        movie.setScaledSize(
-            size.scaled(PREVIEW_SIZE, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
-        )
+        movie.setScaledSize(self._filling(size))
         # A GIF or WebP may ask to play only N times; the preview always loops.
         movie.finished.connect(lambda m=movie: self._restart_movie(m))
         movie.error.connect(lambda error, m=movie: self._on_movie_error(m, error))
@@ -366,6 +393,15 @@ class MediaPreview(QStackedWidget):
 
         self.stop()
         self._worker.shutdown(wait=True, cancel_futures=True)
+
+    def mousePressEvent(self, event):
+        """Accepted, to be told of the release."""
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.clicked.emit()
 
     # --------------------------------------------------
     # Pause while hidden

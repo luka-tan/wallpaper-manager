@@ -47,6 +47,7 @@ class DetailsPanel(QFrame):
     favorite_requested = Signal()
     apply_requested = Signal()
     collections_requested = Signal()
+    preview_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -76,6 +77,9 @@ class DetailsPanel(QFrame):
         # Still image, animation (GIF, animated WebP) or video (see preview.py)
         self.preview = MediaPreview()
         self.preview.video_started.connect(self._on_video_started)
+        self.preview.clicked.connect(self.preview_requested)
+        self.preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview.setToolTip("Larger preview (Space)")
 
         self.resolution_label = QLabel()
         self.format_label = QLabel()

@@ -9,7 +9,7 @@ MARGIN = 24
 EDGE = 10  # beside the panel, when it covers the bar
 GAP = 20
 
-HINTS = ("← → Browse", "Enter Apply", "F Favorite", "/ Search")
+HINTS = ("← → Browse", "Enter Apply", "Space Preview", "F Favorite", "/ Search")
 CLOSE_HINT = "Esc Close panel"
 
 
