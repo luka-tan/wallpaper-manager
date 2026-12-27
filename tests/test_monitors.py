@@ -144,7 +144,7 @@ def test_video_on_the_configured_monitor(tmp_path: Path) -> None:
 def test_no_theme_without_matugen(tmp_path: Path, make_image, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(matugen_module.subprocess, "run", pytest.fail)  # nothing runs
 
-    assert generate_theme(make_image(tmp_path / "moon.png")) is False  # conftest: not installed
+    assert generate_theme(make_image(tmp_path / "moon.png")) is None  # conftest: not installed
 
 
 def test_theme_with_matugen(tmp_path: Path, make_image, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -156,5 +156,5 @@ def test_theme_with_matugen(tmp_path: Path, make_image, monkeypatch: pytest.Monk
         lambda command, **kwargs: commands.append(command) or subprocess.CompletedProcess(command, 0, "", ""),
     )
 
-    assert generate_theme(make_image(tmp_path / "moon.png")) is True
+    assert generate_theme(make_image(tmp_path / "moon.png")) is not None
     assert commands[0][:2] == ["matugen", "image"]

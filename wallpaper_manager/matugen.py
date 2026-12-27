@@ -1,3 +1,4 @@
+import json
 import logging
 import shutil
 import subprocess
@@ -11,6 +12,22 @@ from .config import ANIMATION_FRAME_PATH, VIDEO_FORMATS
 # black. A shorter video gives its first frame.
 VIDEO_FRAME_SECONDS = 1
 
+# The interface's colours (theme.Colors) and Matugen's names for them.
+ROLES = {
+    "background": "surface",
+    "surface": "surface_container_low",
+    "container": "surface_container_high",
+    "accent": "primary",
+    "on_accent": "on_primary",
+    "text": "on_surface",
+    "text_secondary": "on_surface_variant",
+}
+
+# "--json" adds the colours to what Matugen does.
+OPTIONS = ("--mode", "dark", "--source-color-index", "0", "--json", "hex", "--quiet")
+
+# Neither templates nor commands: the user's configuration has no part in it.
+EMPTY_CONFIG = "[config]\n[templates]\n"
 
 logger = logging.getLogger(__name__)
 
@@ -91,10 +108,45 @@ def theme_source(wallpaper: Path) -> Path:
     return ANIMATION_FRAME_PATH
 
 
-def generate_theme(wallpaper: Path) -> bool:
-    """Generate the Matugen colour theme of this wallpaper.
+def parse_palette(output: str) -> dict[str, str]:
+    """The interface's colours in Matugen's output; empty if there are none."""
 
-    Matugen is optional: without it, nothing happens and False is returned.
+    try:
+        # The user's hooks can print something after the JSON object.
+        found, _ = json.JSONDecoder().raw_decode(output, output.index("{"))
+        return {
+            role: found["colors"][name]["dark"]["color"] for role, name in ROLES.items()
+        }
+    except (ValueError, KeyError, TypeError):
+        logger.warning("Matugen gave no colours that can be used.")
+        return {}
+
+
+def _run(command: list[str], **options) -> dict[str, str]:
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=30, **options
+    )
+
+    if result.returncode != 0:
+        error = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"Matugen failed: {error}")
+
+    return parse_palette(result.stdout)
+
+
+def read_palette(image: Path) -> dict[str, str]:
+    """The colours Matugen gives to an image; nothing else is changed."""
+
+    return _run(
+        ["matugen", "image", str(image), "--config", "/dev/stdin", "--dry-run", *OPTIONS],
+        input=EMPTY_CONFIG,
+    )
+
+
+def generate_theme(wallpaper: Path) -> dict[str, str] | None:
+    """Generate the Matugen colour theme of this wallpaper; return its colours.
+
+    Matugen is optional: without it, nothing happens and None is returned.
     """
 
     wallpaper = wallpaper.expanduser().resolve()
@@ -104,26 +156,6 @@ def generate_theme(wallpaper: Path) -> bool:
 
     if not matugen_installed():
         logger.info("Matugen is not installed: no colour theme generated.")
-        return False
+        return None
 
-    command = [
-        "matugen",
-        "image",
-        str(theme_source(wallpaper)),
-        "--mode", "dark",
-        "--source-color-index", "0",
-        "--quiet",
-    ]
-
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-    if result.returncode != 0:
-        error = result.stderr.strip() or result.stdout.strip()
-        raise RuntimeError(f"Matugen failed: {error}")
-
-    return True
+    return _run(["matugen", "image", str(theme_source(wallpaper)), *OPTIONS])

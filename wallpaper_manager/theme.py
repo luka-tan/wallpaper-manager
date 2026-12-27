@@ -106,6 +106,10 @@ def _shades(colors: Colors) -> dict[str, str]:
     }
 
 
+def outline(colors: Colors) -> str:
+    return _shades(colors)["border_strong"]
+
+
 def disabled_text(colors: Colors) -> str:
     return _shades(colors)["text_disabled"]
 

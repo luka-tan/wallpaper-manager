@@ -465,12 +465,12 @@ def test_matugen_reads_a_frame_extracted_by_ffmpeg(
 ) -> None:
     video = copy_video(tmp_path)
 
-    assert generate_theme(video) is True  # no player needed
+    assert generate_theme(video) is not None  # no player needed
 
     assert ffmpeg.calls == [
         ffmpeg_command(video, 1, frame_path),  # past a fade-in from black
         ["matugen", "image", str(frame_path),
-         "--mode", "dark", "--source-color-index", "0", "--quiet"],
+         "--mode", "dark", "--source-color-index", "0", "--json", "hex", "--quiet"],
     ]
 
 

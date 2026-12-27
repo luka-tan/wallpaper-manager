@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from wallpaper_manager import __version__, dialogs, settings, theme
 from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
+from wallpaper_manager.theming import ThemeWorker
 from wallpaper_manager.viewer import Viewer
 from wallpaper_manager.wallpaper import type_badge_text
 from wallpaper_manager.widgets import PanelScrollArea
@@ -1576,6 +1577,8 @@ def record_applies(monkeypatch: pytest.MonkeyPatch) -> list:
     import wallpaper_manager.window as window_module
 
     calls = []
+    # In this thread, so that the theme comes before the next line of the test.
+    monkeypatch.setattr(ThemeWorker, "_submit", lambda self, executor, work, *args: work(*args))
     monkeypatch.setattr(
         window_module,
         "apply_wallpaper",
@@ -3619,7 +3622,7 @@ def test_sidebar_names_the_applied_wallpaper(
     window: WallpaperWindow, monkeypatch, matugen: bool, title: str
 ) -> None:
     record_applies(monkeypatch)
-    monkeypatch.setattr("wallpaper_manager.window.matugen_installed", lambda: matugen)
+    monkeypatch.setattr("wallpaper_manager.matugen.matugen_installed", lambda: matugen)
     assert window.sidebar.applied_name.isHidden()
 
     window.select_wallpaper(card_named(window, "b.png").wallpaper)

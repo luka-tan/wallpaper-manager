@@ -4,8 +4,8 @@ Everything but the actions scrolls when the window is too short, so "Apply"
 always stays in view.
 """
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -40,6 +40,45 @@ def format_duration(milliseconds: int) -> str:
     hours, rest = divmod(seconds, 3600)
     minutes, seconds = divmod(rest, 60)
     return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+
+
+class Swatches(QWidget):
+    """The five main colours the interface would take from a wallpaper."""
+
+    HEIGHT = 28
+    GAP = 6
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(self.HEIGHT)
+        self.setToolTip("The theme's colors if you apply this wallpaper")
+        self.colors: theme.Colors | None = None  # None: not known yet
+        self.empty = theme.FALLBACK
+
+    def shades(self) -> list[str]:
+        if self.colors is None:
+            return [self.empty.container] * 5
+
+        colors = self.colors
+        return [
+            colors.accent, colors.text, colors.container, colors.surface,
+            colors.background,
+        ]
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(theme.outline(self.empty)), 1))
+        shades = self.shades()
+        step = (self.width() + self.GAP) / len(shades)
+
+        for position, shade in enumerate(shades):
+            painter.setBrush(QColor(shade))
+            painter.drawRoundedRect(
+                QRectF(position * step + 0.5, 0.5, step - self.GAP - 1, self.HEIGHT - 1),
+                7,
+                7,
+            )
 
 
 class DetailsPanel(QFrame):
@@ -81,6 +120,14 @@ class DetailsPanel(QFrame):
         self.preview.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview.setToolTip("Larger preview (Space)")
 
+        self.palette_label = QLabel("Matugen palette")
+        self.palette_label.setObjectName("SectionLabel")
+        self.swatches = Swatches()
+        palette = QVBoxLayout()
+        palette.setSpacing(8)
+        palette.addWidget(self.palette_label)
+        palette.addWidget(self.swatches)
+
         self.resolution_label = QLabel()
         self.format_label = QLabel()
         self.size_label = QLabel()
@@ -119,6 +166,7 @@ class DetailsPanel(QFrame):
         layout.setSpacing(GAP)
         layout.addLayout(title)
         layout.addWidget(self.preview)
+        layout.addLayout(palette)
         layout.addLayout(metadata)
         layout.addStretch()
 
@@ -157,6 +205,8 @@ class DetailsPanel(QFrame):
         self._colors = colors
         self._icons = icons
         icons.put(self.close_button, "close", colors.text)
+        self.swatches.empty = colors
+        self.swatches.update()
         self.set_favorite(self._favorite)
 
     @property
@@ -204,6 +254,14 @@ class DetailsPanel(QFrame):
 
         self._wallpaper = None
         self.preview.show_message("")
+
+    def set_palette(self, colors: theme.Colors | None, visible: bool = True) -> None:
+        """Show these colours, or empty places while they are not known."""
+
+        self.swatches.colors = colors
+        self.swatches.update()
+        self.swatches.setVisible(visible)
+        self.palette_label.setVisible(visible)
 
     def set_collections(self, names: list[str]) -> None:
         self.collections_label.setText(", ".join(names) or "None")

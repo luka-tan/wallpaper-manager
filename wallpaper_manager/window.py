@@ -18,13 +18,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import details, dialogs, settings, sidebar, theme
+from . import details, dialogs, matugen, settings, sidebar, theme
 from .config import WALLPAPER_DIR
 from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
 from .details import DetailsPanel
 from .gallery import DEFAULT_COLUMNS, MAX_COLUMNS, MIN_COLUMNS, SIDE_MARGIN, WallpaperGrid
 from .importer import import_files
-from .matugen import generate_theme, matugen_installed
+from .matugen import generate_theme
 from .sidebar import Sidebar
 from .statusbar import StatusBar
 from .wallpaper import (
@@ -35,6 +35,7 @@ from .wallpaper import (
     delete_wallpaper_permanently,
     get_wallpapers,
 )
+from .theming import ThemeWorker
 from .viewer import Viewer
 from .widgets import ElidedLabel, elide, restyle
 
@@ -128,10 +129,16 @@ class WallpaperWindow(QWidget):
         # Folded sidebar: shown over the gallery on demand.
         self.sidebar_open = False
 
+        self.theming = ThemeWorker(lambda path: generate_theme(path), self)
+        self.theming.theme_ready.connect(self.on_theme_ready)
+        self.theming.theme_failed.connect(self.on_theme_failed)
+        self.theming.palette_ready.connect(self.on_palette_ready)
+
         self.build_ui()
         self.refresh_collections()
         self.load_wallpapers()
         self.update_applied()
+        self.restore_colors()
         self.update_layout()
         self.focus_gallery()  # the arrow keys work at once
 
@@ -187,6 +194,70 @@ class WallpaperWindow(QWidget):
         self.grid.set_colors(colors)
 
     # --------------------------------------------------
+    # Colours: Matugen's for the applied wallpaper
+    # --------------------------------------------------
+
+    def restore_colors(self):
+        """Open with the theme of the wallpaper applied last."""
+
+        applied = settings.last_wallpaper()
+
+        if applied is None or not matugen.matugen_installed():
+            return
+
+        path = applied[0]
+        saved = settings.theme_colors(path)
+
+        if saved is not None:
+            self.apply_colors(theme.Colors.from_mapping(saved))
+        elif path.is_file():  # applied by an older version
+            self.theming.read(path)
+
+    def on_theme_ready(self, path, palette: dict[str, str] | None):
+        colors = theme.Colors.from_mapping(palette) if palette else theme.FALLBACK
+
+        try:
+            settings.remember_theme(path, palette or {})
+        except OSError as error:
+            logger.warning("Could not save the theme's colours: %s", error)
+
+        if colors != self.colors:
+            self.apply_colors(colors)
+
+    def on_theme_failed(self, path, message: str):
+        self.on_theme_ready(path, None)
+        QMessageBox.warning(
+            self,
+            "Theme error",
+            f"Wallpaper applied, but theme generation failed:\n\n{message}",
+        )
+
+    def on_palette_ready(self, path, palette: dict[str, str] | None):
+        shown = self.details.wallpaper
+
+        if shown is not None and shown.path == path:
+            self.show_palette(palette)
+
+    def show_palette(self, palette: dict[str, str] | None):
+        self.details.set_palette(
+            theme.Colors.from_mapping(palette) if palette else None, visible=bool(palette)
+        )
+
+    def request_palette(self, wallpaper: Wallpaper):
+        """Show the wallpaper's own colours, as soon as they are known."""
+
+        if not matugen.matugen_installed():
+            self.details.set_palette(None, visible=False)
+            return
+
+        palette = self.theming.palette(wallpaper.path)
+
+        if palette:
+            self.show_palette(palette)
+        else:
+            self.details.set_palette(None)  # keeps its place
+
+    # --------------------------------------------------
     # Views and collections
     # --------------------------------------------------
 
@@ -215,7 +286,7 @@ class WallpaperWindow(QWidget):
 
         applied = settings.last_wallpaper()
         self.sidebar.set_applied(
-            None if applied is None else applied[0].stem, themed=matugen_installed()
+            None if applied is None else applied[0].stem, themed=matugen.matugen_installed()
         )
 
     def select_view(self, collection_id: int | None, favorites_only: bool):
@@ -602,6 +673,7 @@ class WallpaperWindow(QWidget):
         self.details.preview.shutdown()
         self.viewer.preview.shutdown()
         self.grid.stop()
+        self.theming.stop()
 
         super().closeEvent(event)
 
@@ -1084,6 +1156,7 @@ class WallpaperWindow(QWidget):
             self.details.show_wallpaper(
                 wallpaper, file_size, self.grid.loader.peek(wallpaper)
             )
+            self.request_palette(wallpaper)
             self.update_collections()
 
     def on_preview_failed(self, path, message: str, definitive: bool):
@@ -1130,19 +1203,9 @@ class WallpaperWindow(QWidget):
 
         self.update_applied()
 
-        try:
-            with wait_cursor():
-                generate_theme(path)
-        except Exception as error:
-            QMessageBox.warning(
-            self,
-            "Theme error",
-            f"Wallpaper applied, but theme generation failed:\n\n{error}",
-        )
-            return
-
         self.update_apply_buttons(applied=True)
         self.show_feedback(f"Applied “{path.stem}”")
+        self.theming.generate(path)
 
     def on_sound_toggled(self, checked: bool):
         # The running video keeps its mode until the next Apply.

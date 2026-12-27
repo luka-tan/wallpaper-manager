@@ -272,9 +272,9 @@ def test_matugen_receives_the_first_frame(
     monkeypatch.setattr(matugen_module.subprocess, "run", fake_run)
     monkeypatch.setattr(matugen_module, "matugen_installed", lambda: True)
 
-    assert generate_theme(make_animation(tmp_path / "loop.gif")) is True
+    assert generate_theme(make_animation(tmp_path / "loop.gif")) is not None
 
     assert commands == [[
         "matugen", "image", str(frame_path),
-        "--mode", "dark", "--source-color-index", "0", "--quiet",
+        "--mode", "dark", "--source-color-index", "0", "--json", "hex", "--quiet",
     ]]

@@ -16,6 +16,9 @@ GALLERY_COLUMNS = "gallery_columns"
 # The last wallpaper applied, restored at login ("--restore").
 LAST_WALLPAPER = "last_wallpaper"
 
+# The colours of its theme, to open the window with them at once.
+THEME_COLORS = "theme_colors"
+
 
 def load_settings() -> dict[str, Any]:
     try:
@@ -72,3 +75,19 @@ def last_wallpaper() -> tuple[Path, bool] | None:
         return None
 
     return Path(path), sound
+
+
+def remember_theme(path: Path, colors: dict[str, str]) -> None:
+    set_value(THEME_COLORS, {"path": str(path), "colors": colors})
+
+
+def theme_colors(path: Path) -> dict[str, Any] | None:
+    """The colours saved for this wallpaper, not checked."""
+
+    saved = load_settings().get(THEME_COLORS)
+
+    if not isinstance(saved, dict) or saved.get("path") != str(path):
+        return None
+
+    colors = saved.get("colors")
+    return colors if isinstance(colors, dict) and colors else None
