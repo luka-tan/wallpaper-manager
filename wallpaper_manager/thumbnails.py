@@ -35,6 +35,8 @@ from .wallpaper import gallery_thumbnail_path_for
 
 logger = logging.getLogger(__name__)
 
+GALLERY_SIZE = QSize(*GALLERY_THUMBNAIL_SIZE)
+
 WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
 MEMORY_LIMIT = 128 * 1024 * 1024
 # More than a screenful. Older requests are for cells scrolled out of view;
@@ -47,10 +49,10 @@ MAX_PENDING = 100
 # --------------------------------------------------
 
 
-def crop_box(width: int, height: int) -> QRect:
-    """The largest centred area with the gallery's proportions."""
+def crop_box(width: int, height: int, shape: QSize = GALLERY_SIZE) -> QRect:
+    """The largest centred area with the proportions of ``shape``."""
 
-    across, down = GALLERY_THUMBNAIL_SIZE
+    across, down = shape.toTuple()
     crop_width = max(1, min(width, round(height * across / down)))
     crop_height = max(1, min(height, round(width * down / across)))
 
@@ -62,11 +64,31 @@ def crop_box(width: int, height: int) -> QRect:
     )
 
 
-def thumbnail_size(box: QRect) -> QSize:
-    """Never larger than the image itself."""
+def read_picture(path: Path, size: QSize) -> Image.Image:
+    """An image, or an animation's first frame, cut and shrunk to ``size``.
 
-    across, down = GALLERY_THUMBNAIL_SIZE
-    return QSize(min(across, box.width()), min(down, box.height()))
+    A smaller image is only cut. For worker threads: Pillow lets the interface
+    run while it decodes.
+    """
+
+    with Image.open(path) as image:
+        # Lets the JPEG decoder skip detail that would be thrown away.
+        image.draft("RGB", size.toTuple())
+        box = crop_box(*image.size, size)
+        return image.convert("RGB").resize(
+            size.boundedTo(box.size()).toTuple(),
+            Image.Resampling.LANCZOS,
+            box=(box.x(), box.y(), box.x() + box.width(), box.y() + box.height()),
+            reducing_gap=2,
+        )
+
+
+def to_qimage(picture: Image.Image) -> QImage:
+    """Copy an RGB Pillow image."""
+
+    width, height = picture.size
+    data = picture.tobytes()
+    return QImage(data, width, height, width * 3, QImage.Format.Format_RGB888).copy()
 
 
 def cached_gallery_thumbnail(path: Path) -> Path | None:
@@ -90,16 +112,7 @@ def make_image_thumbnail(path: Path) -> Path:
     # out of date and will be made again.
     mtime = path.stat().st_mtime_ns
 
-    with Image.open(path) as image:
-        # Lets the JPEG decoder skip detail that would be thrown away.
-        image.draft("RGB", GALLERY_THUMBNAIL_SIZE)
-        box = crop_box(*image.size)
-        picture = image.convert("RGB").resize(
-            thumbnail_size(box).toTuple(),
-            Image.Resampling.LANCZOS,
-            box=(box.x(), box.y(), box.x() + box.width(), box.y() + box.height()),
-            reducing_gap=2,
-        )
+    picture = read_picture(path, GALLERY_SIZE)
 
     # Several threads and app instances can work on the same wallpaper.
     temporary = thumbnail.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
@@ -123,7 +136,7 @@ def save_video_thumbnail(image: QImage, video: Path) -> Path:
     box = crop_box(image.width(), image.height())
     write_jpeg(
         image.copy(box).scaled(
-            thumbnail_size(box),
+            GALLERY_SIZE.boundedTo(box.size()),
             Qt.AspectRatioMode.IgnoreAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         ),
@@ -271,6 +284,12 @@ class ThumbnailLoader(QObject):
         if entry is None or entry.pixmap.size() != size:
             self._request(_Request(path, wallpaper.type == "video", size, radius))
 
+        return None if entry is None else entry.pixmap
+
+    def peek(self, wallpaper: Wallpaper) -> QPixmap | None:
+        """The thumbnail in memory at any size, without loading anything."""
+
+        entry = self._entries.get(wallpaper.path)
         return None if entry is None else entry.pixmap
 
     def failure(self, wallpaper: Wallpaper) -> Failure | None:

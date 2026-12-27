@@ -2,7 +2,8 @@
 
 ``MediaPreview`` shows one wallpaper at a time:
 
-- still images: a scaled QPixmap, exactly as before Phase 4;
+- still images: decoded in a worker thread. The gallery's thumbnail is shown
+  meanwhile, so that a click never waits for a large file;
 - animations (GIFs and animated WebP files, type "animated"): a QMovie,
   looping forever (a file with a single frame is shown as a still image, so
   no timer runs for nothing). WebP is read by Qt's qwebp plugin, shipped
@@ -33,11 +34,13 @@ Failures (same rules as thumbnails, see media.py)
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from PIL import Image
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QImageReader, QMovie, QPixmap
+from PySide6.QtGui import QImage, QImageReader, QMovie, QPixmap
 from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QLabel, QStackedWidget, QWidget
@@ -55,10 +58,12 @@ from .media import (
     read_failure_marker,
     write_failure_marker,
 )
+from .thumbnails import read_picture, rounded_picture, to_qimage
 
 logger = logging.getLogger(__name__)
 
-PREVIEW_SIZE = QSize(253, 170)
+PREVIEW_SIZE = QSize(280, 158)  # 16:9, filled like the desktop
+RADIUS = 10
 VIDEO_START_TIMEOUT_MS = 3000
 UNAVAILABLE_TEXT = "Preview unavailable"
 
@@ -80,13 +85,21 @@ class VideoInfo:
     codec: str  # as declared by the file; "" if unknown
 
 
-def _fit(size: QSize, bounds: QSize = PREVIEW_SIZE) -> QSize:
-    return size.scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio)
+def _is_animated(path: Path) -> bool:
+    """Whether there is a second frame (without reading all of them)."""
+
+    try:
+        with Image.open(path) as image:
+            return getattr(image, "is_animated", False)
+    except Exception:  # Pillow raises many exception types
+        return False
 
 
 class MediaPreview(QStackedWidget):
     video_started = Signal(Path, VideoInfo)  # first frame of a video shown
     failed = Signal(Path, str, bool)  # path, message, definitive
+
+    _image_ready = Signal(int, object)  # request, QImage or None (worker thread)
 
     def __init__(
         self,
@@ -121,6 +134,12 @@ class MediaPreview(QStackedWidget):
         self._has_frame = False
         self._paused_by_hide = False
 
+        # Each show_*() or stop() makes the images still being read stale.
+        self._request = 0
+        self._image_path: Path | None = None
+        self._worker = ThreadPoolExecutor(1, thread_name_prefix="preview")
+        self._image_ready.connect(self._on_image_ready)
+
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
@@ -151,48 +170,91 @@ class MediaPreview(QStackedWidget):
 
     def show_message(self, text: str, tooltip: str = "") -> None:
         self.stop()
+        self._image_path = None
         self.image_label.clear()
         self.image_label.setText(text)
         self.image_label.setToolTip(tooltip)
         self.setCurrentWidget(self.image_label)
 
-    def show_image(self, path: Path) -> QSize | None:
-        """Show a still image; return its full size, or None if unreadable."""
+    def show_image(self, path: Path, placeholder: QPixmap | None = None) -> QSize | None:
+        """Show a still image; return its full size, or None if unreadable.
+
+        ``placeholder`` is shown until the image has been read.
+        """
 
         self.stop()
-        image = QPixmap(str(path))
+        reader = QImageReader(str(path))
+        reader.setDecideFormatFromContent(True)
+        size = reader.size()  # only reads the file's header
 
-        if image.isNull():
+        if not size.isValid():
             self.show_message(UNAVAILABLE_TEXT)
             return None
 
         self.image_label.setToolTip("")
-        self.image_label.setPixmap(
-            image.scaled(
-                PREVIEW_SIZE,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        )
-        self.setCurrentWidget(self.image_label)
-        return image.size()
 
-    def show_gif(self, path: Path) -> QSize | None:
+        # The same image again: it stays until the file has been read again.
+        if path != self._image_path:
+            self._image_path = path
+            self.image_label.clear()
+
+            if placeholder is not None:
+                self._show_picture(self._rounded(placeholder.toImage()))
+
+        self.setCurrentWidget(self.image_label)
+        self._worker.submit(self._read_image, self._request, path, self._pixels())
+        return size
+
+    def _pixels(self) -> QSize:
+        return (PREVIEW_SIZE.toSizeF() * self.devicePixelRatioF()).toSize()
+
+    def _rounded(self, image: QImage) -> QImage:
+        return rounded_picture(image, self._pixels(), RADIUS * self.devicePixelRatioF())
+
+    def _show_picture(self, image: QImage) -> None:
+        pixmap = QPixmap.fromImage(image)
+        pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+        self.image_label.setPixmap(pixmap)
+
+    def _read_image(self, request: int, path: Path, size: QSize) -> None:
+        """Runs in the worker thread."""
+
+        if request != self._request:
+            return  # another wallpaper was selected meanwhile
+
+        try:
+            image = to_qimage(read_picture(path, size))
+        except Exception as error:  # Pillow raises many exception types
+            logger.warning("Cannot preview %s: %s", path, error)
+            image = None
+
+        self._image_ready.emit(request, image)
+
+    def _on_image_ready(self, request: int, image: QImage | None) -> None:
+        if request != self._request:
+            return
+
+        if image is None:
+            self.show_message(UNAVAILABLE_TEXT)
+        else:
+            self._show_picture(self._rounded(image))
+
+    def show_gif(self, path: Path, placeholder: QPixmap | None = None) -> QSize | None:
         """Animate a GIF or animated WebP; return its size, or None if unreadable.
 
-        A truncated animation has no readable frame: it is shown as an
-        unreadable still image ("Preview unavailable").
+        A truncated animation has no readable frame: it ends as an unreadable
+        still image ("Preview unavailable").
         """
 
         if self._movie is not None and self._path == path:
             return self._movie_size  # already playing it
 
         self.stop()
-        reader = QImageReader(str(path))
-        size = reader.size()
 
-        if reader.imageCount() <= 1:
-            return self.show_image(path)
+        if not _is_animated(path):
+            return self.show_image(path, placeholder)
+
+        size = QImageReader(str(path)).size()
 
         movie = QMovie(str(path), parent=self)
 
@@ -202,7 +264,9 @@ class MediaPreview(QStackedWidget):
             return None
 
         movie.setCacheMode(QMovie.CacheMode.CacheNone)  # frames read as needed
-        movie.setScaledSize(_fit(size))
+        movie.setScaledSize(
+            size.scaled(PREVIEW_SIZE, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+        )
         # A GIF or WebP may ask to play only N times; the preview always loops.
         movie.finished.connect(lambda m=movie: self._restart_movie(m))
         movie.error.connect(lambda error, m=movie: self._on_movie_error(m, error))
@@ -278,6 +342,7 @@ class MediaPreview(QStackedWidget):
         """Stop playback and release the file and the objects."""
 
         self._timer.stop()
+        self._request += 1
         self._paused_by_hide = False
 
         if self._movie is not None:
@@ -295,6 +360,12 @@ class MediaPreview(QStackedWidget):
 
         self._path = None
         self._has_frame = False
+
+    def shutdown(self) -> None:
+        """Stop for good, before the application ends."""
+
+        self.stop()
+        self._worker.shutdown(wait=True, cancel_futures=True)
 
     # --------------------------------------------------
     # Pause while hidden

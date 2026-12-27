@@ -109,8 +109,8 @@ def test_inter_is_bundled_with_its_licence_and_used(window) -> None:
     assert theme.load_font()
     assert "SIL Open Font License" in (theme.FONT_DIR / "LICENSE-Inter.txt").read_text()
 
-    window.apply_button.ensurePolished()
-    assert QFontInfo(window.apply_button.font()).family() == "Inter"
+    window.details.apply_button.ensurePolished()
+    assert QFontInfo(window.details.apply_button.font()).family() == "Inter"
 
     for weight in (QFont.Weight.Normal, QFont.Weight.Medium, QFont.Weight.DemiBold):
         info = QFontInfo(QFont("Inter", 13, weight))
@@ -143,7 +143,7 @@ def test_icons_are_drawn_in_the_given_colour(qapp, path: Path) -> None:
 
 def test_every_icon_used_exists() -> None:
     names = {path.stem for path in theme.ICON_DIR.glob("*.svg")}
-    assert {"grid", "star", "star-filled", "folder", "plus", "arrow-left"} <= names
+    assert {"grid", "star", "star-filled", "folder", "plus", "close", "menu", "more"} <= names
 
 
 def test_no_unicode_symbol_is_used_as_an_icon() -> None:
@@ -158,22 +158,22 @@ def test_no_unicode_symbol_is_used_as_an_icon() -> None:
 def test_window_changes_colours_while_open(window) -> None:
     window.resize(1150, 720)
     window.show()
-    before = window.add_button.icon().pixmap(20, 16).toImage()
+    before = window.sidebar.all_button.icon().pixmap(20, 16).toImage()
 
     window.apply_colors(Colors.from_mapping(WARM))
     picture = window.grab().toImage()
 
-    assert picture.pixelColor(5, 5).name() == "#14140e"
-    assert window.add_button.icon().pixmap(20, 16).toImage() != before
+    assert picture.pixelColor(5, 5).name() == "#1c1c14"  # the sidebar
+    assert window.sidebar.all_button.icon().pixmap(20, 16).toImage() != before
 
 
 def test_navigation_does_not_draw_the_icons_again(window, monkeypatch) -> None:
-    window.favorites_button.click()
-    window.all_button.click()
+    window.sidebar.favorites_button.click()
+    window.sidebar.all_button.click()
     drawn = []
     monkeypatch.setattr(theme, "button_icon", lambda *args: drawn.append(args))
 
-    window.favorites_button.click()
-    window.all_button.click()
+    window.sidebar.favorites_button.click()
+    window.sidebar.all_button.click()
 
     assert drawn == []

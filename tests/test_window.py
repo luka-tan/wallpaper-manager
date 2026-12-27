@@ -3,15 +3,24 @@
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QPoint, QRect, QSize, Qt
-from PySide6.QtGui import QContextMenuEvent
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QMargins,
+    QPoint,
+    QPointF,
+    QRect,
+    QSize,
+    Qt,
+)
+from PySide6.QtGui import QContextMenuEvent, QKeyEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QLabel,
     QPushButton,
     QWidget,
@@ -20,7 +29,8 @@ from PySide6.QtWidgets import (
 from wallpaper_manager import __version__, dialogs, settings, theme
 from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
 from wallpaper_manager.wallpaper import type_badge_text
-from wallpaper_manager.window import PanelScrollArea, WallpaperWindow
+from wallpaper_manager.widgets import PanelScrollArea
+from wallpaper_manager.window import WallpaperWindow
 
 
 @dataclass
@@ -213,7 +223,7 @@ def test_selecting_collection_filters_gallery(window: WallpaperWindow, populated
 
 
 def test_sidebar_lists_database_collections(window: WallpaperWindow) -> None:
-    labels = [button.text() for button in window.collection_buttons.values()]
+    labels = [button.text() for button in window.sidebar.collection_buttons.values()]
 
     assert labels == ["Nature", "Space"]
 
@@ -221,7 +231,7 @@ def test_sidebar_lists_database_collections(window: WallpaperWindow) -> None:
 def test_sidebar_button_selects_collection(window: WallpaperWindow, populated) -> None:
     _, space, _ = populated
 
-    window.collection_buttons[space.id].click()
+    window.sidebar.collection_buttons[space.id].click()
 
     assert window.current_collection_id == space.id
     assert card_names(window) == ["a.png", "b.png"]
@@ -273,8 +283,8 @@ def test_selecting_file_deleted_after_loading(window: WallpaperWindow) -> None:
 
     window.select_wallpaper(card.wallpaper)
 
-    assert window.preview_image.text() == "File not found"
-    assert not window.apply_button.isEnabled()
+    assert window.status_bar.message() == f"File not found: {card.wallpaper.filename}"
+    assert window.details.isHidden() and window.quick_apply_button.isHidden()
     assert window.selected_wallpaper is None
 
 
@@ -284,10 +294,10 @@ def test_selecting_wallpaper_shows_metadata(window: WallpaperWindow) -> None:
     window.select_wallpaper(card.wallpaper)
 
     assert window.selected_wallpaper == card.wallpaper
-    assert window.preview_name.text() == "a.png"
-    assert window.resolution_label.text() == "Resolution  64 × 40"
-    assert window.format_label.text() == "Format  PNG"
-    assert window.apply_button.isEnabled()
+    assert window.details.name_label.text() == "a.png"
+    assert window.details.resolution_label.text() == "64 × 40"
+    assert window.details.format_label.text() == "PNG"
+    assert window.details.apply_button.isEnabled()
 
 
 # --------------------------------------------------
@@ -327,8 +337,8 @@ def test_identical_filenames_are_selected_independently(
 
 
 def test_all_button_is_active_initially(window: WallpaperWindow) -> None:
-    assert is_active(window.all_button)
-    assert not any(is_active(b) for b in window.collection_buttons.values())
+    assert is_active(window.sidebar.all_button)
+    assert not any(is_active(b) for b in window.sidebar.collection_buttons.values())
 
 
 def test_active_highlight_follows_selection(window: WallpaperWindow, populated) -> None:
@@ -336,14 +346,14 @@ def test_active_highlight_follows_selection(window: WallpaperWindow, populated) 
 
     window.select_collection(space.id)
 
-    assert is_active(window.collection_buttons[space.id])
-    assert not is_active(window.collection_buttons[nature.id])
-    assert not is_active(window.all_button)
+    assert is_active(window.sidebar.collection_buttons[space.id])
+    assert not is_active(window.sidebar.collection_buttons[nature.id])
+    assert not is_active(window.sidebar.all_button)
 
-    window.all_button.click()
+    window.sidebar.all_button.click()
 
-    assert is_active(window.all_button)
-    assert not is_active(window.collection_buttons[space.id])
+    assert is_active(window.sidebar.all_button)
+    assert not is_active(window.sidebar.collection_buttons[space.id])
 
 
 def test_header_shows_library_title_and_count(window: WallpaperWindow) -> None:
@@ -376,12 +386,12 @@ def test_long_collection_name_is_elided_with_tooltip(
     window.show()
     qapp.processEvents()
 
-    button = window.collection_buttons[collection.id]
+    button = window.sidebar.collection_buttons[collection.id]
     shown = button.displayed_text()
     assert button.text() == name
     assert shown.endswith("…")
     assert button.fontMetrics().horizontalAdvance(shown) <= button.available_text_width()
-    assert button.available_text_width() == 99  # 175 px sidebar minus chrome and icon
+    assert button.available_text_width() < 232 - 24 - 20 - 20  # sidebar, padding, icon
     assert button.toolTip() == name
 
     window.select_collection(collection.id)
@@ -467,7 +477,7 @@ def test_reload_preserves_selection_by_id(window: WallpaperWindow) -> None:
 
     assert window.selected_wallpaper.id == selected_id
     assert card_named(window, "b.png").selected is True
-    assert window.preview_name.text() == "b.png"
+    assert window.details.name_label.text() == "b.png"
 
 
 def test_reload_clears_selection_when_wallpaper_left_view(
@@ -483,8 +493,8 @@ def test_reload_clears_selection_when_wallpaper_left_view(
     window.reload_gallery()
 
     assert window.selected_wallpaper is None
-    assert window.preview_name.text() == "No selection"
-    assert not window.apply_button.isEnabled()
+    assert window.details.isHidden()
+    assert not window.details.apply_button.isEnabled()
 
 
 def test_reload_preserves_scroll_position(
@@ -529,7 +539,7 @@ def test_collection_menu_actions(window: WallpaperWindow, populated) -> None:
 def test_collection_buttons_request_custom_menu(window: WallpaperWindow) -> None:
     from PySide6.QtCore import Qt
 
-    for button in window.collection_buttons.values():
+    for button in window.sidebar.collection_buttons.values():
         assert button.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
 
 
@@ -547,10 +557,10 @@ def test_rename_collection(window: WallpaperWindow, populated, prompts) -> None:
 
     assert prompts.asked == [("Rename collection", "Space")]
     assert db.get_collection(space.id).name == "Cosmos"
-    assert window.collection_buttons[space.id].text() == "Cosmos"
+    assert window.sidebar.collection_buttons[space.id].text() == "Cosmos"
     assert window.page_title.text() == "Cosmos"
-    assert window.count_label.text() == "Renamed to “Cosmos”"
-    assert is_active(window.collection_buttons[space.id])
+    assert window.status_bar.message() == "Renamed to “Cosmos”"
+    assert is_active(window.sidebar.collection_buttons[space.id])
     assert card_names(window) == ["a.png", "b.png"]
 
 
@@ -582,12 +592,12 @@ def test_rename_rejects_too_long_name(window: WallpaperWindow, populated, prompt
 
 def test_rename_cancel_changes_nothing(window: WallpaperWindow, populated, prompts) -> None:
     db, space, _ = populated
-    before = window.count_label.text()
+    before = window.status_bar.message()
 
     trigger(window.build_collection_menu(space.id), "Rename…")
 
     assert db.get_collection(space.id).name == "Space"
-    assert window.count_label.text() == before
+    assert window.status_bar.message() == before
     assert prompts.warnings == []
 
 
@@ -605,9 +615,9 @@ def test_rename_vanished_collection_recovers(
 
     assert prompts.asked == []
     assert prompts.warnings == ["This collection no longer exists."]
-    assert space.id not in window.collection_buttons
+    assert space.id not in window.sidebar.collection_buttons
     assert window.current_collection_id is None
-    assert is_active(window.all_button)
+    assert is_active(window.sidebar.all_button)
 
 
 # --------------------------------------------------
@@ -629,16 +639,16 @@ def test_delete_current_collection_keeps_wallpapers(
 
     assert prompts.confirmations == [("Space", 2)]
     assert db.get_collection(space.id) is None
-    assert space.id not in window.collection_buttons
+    assert space.id not in window.sidebar.collection_buttons
     assert all(path.is_file() for path in files)
     assert len(db.list_wallpapers()) == 4
 
     assert window.current_collection_id is None
-    assert is_active(window.all_button)
+    assert is_active(window.sidebar.all_button)
     assert card_names(window) == ["a.png", "b.png", "c.png", "d.png"]
     assert window.selected_wallpaper.filename == "a.png"
     assert window.page_title.text() == "Wallpapers"
-    assert window.count_label.text() == "Deleted collection “Space”"
+    assert window.status_bar.message() == "Deleted collection “Space”"
 
 
 def test_delete_current_collection_preserves_search(
@@ -666,7 +676,7 @@ def test_delete_other_collection_keeps_current_view(
 
     assert db.get_collection(nature.id) is None
     assert window.current_collection_id == space.id
-    assert is_active(window.collection_buttons[space.id])
+    assert is_active(window.sidebar.collection_buttons[space.id])
     assert card_names(window) == ["a.png", "b.png"]
     assert [w.filename for w in db.list_wallpapers()] == [
         "a.png", "b.png", "c.png", "d.png"
@@ -684,7 +694,7 @@ def test_delete_cancel_keeps_collection(
     trigger(window.build_collection_menu(space.id), "Delete collection…")
 
     assert db.get_collection(space.id) is not None
-    assert space.id in window.collection_buttons
+    assert space.id in window.sidebar.collection_buttons
     assert len(db.list_wallpapers(space.id)) == 2
 
 
@@ -714,12 +724,12 @@ def test_new_collection_button_creates_and_selects(
 ) -> None:
     prompts.names = ["Minimal"]
 
-    window.new_collection_button.click()
+    window.sidebar.new_collection_button.click()
 
     collection = window.db.get_collection_by_name("Minimal")
     assert collection is not None
     assert window.current_collection_id == collection.id
-    assert is_active(window.collection_buttons[collection.id])
+    assert is_active(window.sidebar.collection_buttons[collection.id])
     assert window.page_title.text() == "Minimal"
     assert card_names(window) == []
 
@@ -727,7 +737,7 @@ def test_new_collection_button_creates_and_selects(
 def test_new_collection_duplicate_reprompts(window: WallpaperWindow, prompts) -> None:
     prompts.names = ["SPACE", "Space 2"]
 
-    window.new_collection_button.click()
+    window.sidebar.new_collection_button.click()
 
     assert "already exists" in prompts.warnings[0]
     assert prompts.asked == [("New collection", ""), ("New collection", "SPACE")]
@@ -739,7 +749,7 @@ def test_new_collection_duplicate_reprompts(window: WallpaperWindow, prompts) ->
 # --------------------------------------------------
 
 
-def test_feedback_expires_and_restores_count(
+def test_feedback_expires(
     window: WallpaperWindow,
     populated,
     prompts,
@@ -750,11 +760,12 @@ def test_feedback_expires_and_restores_count(
     assert window.feedback_timer.isActive()
 
     window.reload_gallery()  # a refresh must not overwrite the message early
-    assert window.count_label.text() == "Renamed to “Cosmos”"
+    assert window.status_bar.message() == "Renamed to “Cosmos”"
 
     window.feedback_timer.stop()
     window.feedback_timer.timeout.emit()
 
+    assert window.status_bar.message() == ""
     assert window.count_label.text() == "4 wallpapers in your library"
 
 
@@ -770,7 +781,7 @@ def test_fixed_sidebar_labels_fit_without_clipping(window: WallpaperWindow, qapp
     window.show()
     qapp.processEvents()
 
-    for button in (window.all_button, window.new_collection_button):
+    for button in (window.sidebar.all_button, window.sidebar.new_collection_button):
         option = QStyleOptionButton()
         button.initStyleOption(option)
         available = button.style().subElementRect(
@@ -868,8 +879,8 @@ def test_add_to_collection_from_submenu(window: WallpaperWindow, populated) -> N
     trigger(submenu(window.build_card_menu(a), "Add to collection"), "Nature")
 
     assert {c.id for c in db.get_wallpaper_collections(a.id)} == {space.id, nature.id}
-    assert window.collections_label.text() == "Collections  Nature, Space"
-    assert window.count_label.text() == "Added to “Nature”"
+    assert window.details.collections_label.text() == "Nature, Space"
+    assert window.status_bar.message() == "Added to “Nature”"
     assert len(cards(window)) == 4
 
 
@@ -882,7 +893,7 @@ def test_add_to_new_collection(window: WallpaperWindow, populated, prompts) -> N
 
     minimal = db.get_collection_by_name("Minimal")
     assert {c.id for c in db.get_wallpaper_collections(a.id)} == {space.id, minimal.id}
-    assert minimal.id in window.collection_buttons
+    assert minimal.id in window.sidebar.collection_buttons
     assert window.current_collection_id is None  # no navigation
 
 
@@ -933,8 +944,8 @@ def test_checklist_sets_multiple_collections(
     trigger(window.build_card_menu(d), "Collections…")
 
     assert {c.id for c in db.get_wallpaper_collections(d.id)} == {space.id, nature.id}
-    assert window.collections_label.text() == "Collections  Nature, Space"
-    assert window.count_label.text() == "Collections updated: 2 added, 0 removed"
+    assert window.details.collections_label.text() == "Nature, Space"
+    assert window.status_bar.message() == "Collections updated: 2 added, 0 removed"
 
 
 def test_checklist_unticking_current_collection_removes_card(
@@ -956,12 +967,12 @@ def test_checklist_unticking_current_collection_removes_card(
 def test_checklist_cancel_changes_nothing(window: WallpaperWindow, populated, prompts) -> None:
     db, space, _ = populated
     a = card_named(window, "a.png").wallpaper
-    before = window.count_label.text()
+    before = window.status_bar.message()
 
     trigger(window.build_card_menu(a), "Collections…")  # prompts.picked is None
 
     assert {c.id for c in db.get_wallpaper_collections(a.id)} == {space.id}
-    assert window.count_label.text() == before
+    assert window.status_bar.message() == before
 
 
 # --------------------------------------------------
@@ -984,7 +995,7 @@ def test_remove_from_collection_keeps_file_and_other_memberships(
     assert a.path.is_file()
     assert db.get_wallpaper(a.id) == a
     assert {c.id for c in db.get_wallpaper_collections(a.id)} == {nature.id}
-    assert window.count_label.text() == "Removed from “Space”"
+    assert window.status_bar.message() == "Removed from “Space”"
 
 
 def test_remove_preserves_search_and_selection(window: WallpaperWindow, populated) -> None:
@@ -1000,7 +1011,7 @@ def test_remove_preserves_search_and_selection(window: WallpaperWindow, populate
     assert window.search_input.text() == ".png"
     assert visible_names(window) == ["b.png"]
     assert window.selected_wallpaper.id == b.id
-    assert window.preview_name.text() == "b.png"
+    assert window.details.name_label.text() == "b.png"
 
 
 def test_removing_selected_card_clears_preview(window: WallpaperWindow, populated) -> None:
@@ -1012,7 +1023,7 @@ def test_removing_selected_card_clears_preview(window: WallpaperWindow, populate
     trigger(window.build_card_menu(a), "Remove from “Space”")
 
     assert window.selected_wallpaper is None
-    assert window.collections_label.text() == "Collections —"
+    assert window.details.isHidden()
 
 
 def test_remove_preserves_scroll_position(
@@ -1059,7 +1070,7 @@ def test_move_changes_only_source_and_target(window: WallpaperWindow, populated)
 
     assert card_names(window) == ["b.png"]
     assert {c.id for c in db.get_wallpaper_collections(a.id)} == {nature.id, minimal.id}
-    assert window.count_label.text() == "Moved to “Nature”"
+    assert window.status_bar.message() == "Moved to “Nature”"
     assert a.path.is_file()
 
 
@@ -1117,7 +1128,7 @@ def test_delete_from_library_moves_file_to_trash(
     )
     assert "a.png" not in card_names(window)
     assert window.selected_wallpaper is None
-    assert window.count_label.text() == "Moved “a.png” to the Trash"
+    assert window.status_bar.message() == "Moved “a.png” to the Trash"
     assert db.get_collection(space.id) is not None
 
 
@@ -1221,7 +1232,7 @@ def test_move_to_vanished_collection_recovers(
 
     assert len(prompts.warnings) == 1
     assert {c.id for c in db.get_wallpaper_collections(a.id)} == {space.id}
-    assert nature.id not in window.collection_buttons
+    assert nature.id not in window.sidebar.collection_buttons
 
 
 # --------------------------------------------------
@@ -1231,10 +1242,10 @@ def test_move_to_vanished_collection_recovers(
 
 def test_preview_lists_collections(window: WallpaperWindow, populated) -> None:
     window.select_wallpaper(card_named(window, "a.png").wallpaper)
-    assert window.collections_label.text() == "Collections  Space"
+    assert window.details.collections_label.text() == "Space"
 
     window.select_wallpaper(card_named(window, "d.png").wallpaper)
-    assert window.collections_label.text() == "Collections  —"
+    assert window.details.collections_label.text() == "None"
 
 
 def test_preview_follows_collection_rename_and_delete(
@@ -1247,10 +1258,10 @@ def test_preview_follows_collection_rename_and_delete(
     prompts.names = ["Cosmos"]
 
     trigger(window.build_collection_menu(space.id), "Rename…")
-    assert window.collections_label.text() == "Collections  Cosmos"
+    assert window.details.collections_label.text() == "Cosmos"
 
     trigger(window.build_collection_menu(space.id), "Delete collection…")
-    assert window.collections_label.text() == "Collections  —"
+    assert window.details.collections_label.text() == "None"
 
 
 # --------------------------------------------------
@@ -1274,7 +1285,7 @@ def test_favorites_entry_fits_and_is_in_library_section(window: WallpaperWindow,
     window.resize(1150, 720)
     window.show()
     qapp.processEvents()
-    button = window.favorites_button
+    button = window.sidebar.favorites_button
     option = QStyleOptionButton()
     button.initStyleOption(option)
     available = button.style().subElementRect(
@@ -1291,13 +1302,13 @@ def test_favorites_view_filters_gallery(window: WallpaperWindow, populated) -> N
     favorite(db, window, "b.png")
     favorite(db, window, "d.png")
 
-    window.favorites_button.click()
+    window.sidebar.favorites_button.click()
 
     assert card_names(window) == ["b.png", "d.png"]
     assert window.page_title.text() == "Favorites"
     assert window.count_label.text() == "2 wallpapers in your favorites"
-    assert is_active(window.favorites_button)
-    assert not is_active(window.all_button)
+    assert is_active(window.sidebar.favorites_button)
+    assert not is_active(window.sidebar.all_button)
 
 
 def test_empty_favorites_view(window: WallpaperWindow) -> None:
@@ -1312,14 +1323,14 @@ def test_leaving_favorites_view(window: WallpaperWindow, populated) -> None:
     favorite(db, window, "c.png")
     window.select_favorites()
 
-    window.collection_buttons[space.id].click()
+    window.sidebar.collection_buttons[space.id].click()
     assert not window.favorites_only
     assert card_names(window) == ["a.png", "b.png"]
-    assert not is_active(window.favorites_button)
+    assert not is_active(window.sidebar.favorites_button)
 
-    window.all_button.click()
+    window.sidebar.all_button.click()
     assert card_names(window) == ["a.png", "b.png", "c.png", "d.png"]
-    assert is_active(window.all_button)
+    assert is_active(window.sidebar.all_button)
 
 
 def test_badge_reflects_favorite_state(
@@ -1347,8 +1358,8 @@ def test_add_to_favorites_from_menu(window: WallpaperWindow, populated) -> None:
     assert db.get_wallpaper(a_card.wallpaper.id).is_favorite
     assert badge_shown(a_card)
     assert a_card.wallpaper.is_favorite  # the card's record was refreshed
-    assert window.favorite_button.text() == "Favorite"
-    assert window.count_label.text() == "Added to favorites"
+    assert window.details.favorite_button.toolTip() == "Remove from favorites"
+    assert window.status_bar.message() == "Added to favorites"
     assert len(cards(window)) == 4
 
 
@@ -1375,23 +1386,19 @@ def test_menu_reads_current_state_not_stale_card(window: WallpaperWindow, popula
 def test_preview_button_toggles_favorite(window: WallpaperWindow, populated) -> None:
     db, _, _ = populated
     a_card = card_named(window, "a.png")
-    assert not window.favorite_button.isEnabled()  # nothing selected yet
-
     window.select_wallpaper(a_card.wallpaper)
-    assert window.favorite_button.isEnabled()
-    assert window.favorite_button.text() == "Add to favorites"
+    assert window.details.favorite_button.toolTip() == "Add to favorites"
 
-    window.favorite_button.click()
+    window.details.favorite_button.click()
     assert db.get_wallpaper(a_card.wallpaper.id).is_favorite
-    assert window.favorite_button.text() == "Favorite"
-    assert window.favorite_button.property("favorite") is True
+    assert window.details.favorite_button.toolTip() == "Remove from favorites"
     assert badge_shown(a_card)
 
-    window.favorite_button.click()
+    window.details.favorite_button.click()
     assert not db.get_wallpaper(a_card.wallpaper.id).is_favorite
-    assert window.favorite_button.text() == "Add to favorites"
+    assert window.details.favorite_button.toolTip() == "Add to favorites"
     assert not badge_shown(a_card)
-    assert window.count_label.text() == "Removed from favorites"
+    assert window.status_bar.message() == "Removed from favorites"
 
 
 def test_unfavorite_in_favorites_view_removes_only_that_card(
@@ -1413,7 +1420,7 @@ def test_unfavorite_in_favorites_view_removes_only_that_card(
     assert card_names(window) == ["b.png", "c.png"]
     assert window.search_input.text() == ".png"
     assert window.selected_wallpaper.id == b_card.wallpaper.id
-    assert window.count_label.text() == "Removed from favorites"
+    assert window.status_bar.message() == "Removed from favorites"
 
 
 def test_unfavorite_selected_in_favorites_view_clears_preview(
@@ -1425,11 +1432,11 @@ def test_unfavorite_selected_in_favorites_view_clears_preview(
     window.select_favorites()
     window.select_wallpaper(cards(window)[0].wallpaper)
 
-    window.favorite_button.click()
+    window.details.favorite_button.click()
 
     assert card_names(window) == []
     assert window.selected_wallpaper is None
-    assert not window.favorite_button.isEnabled()
+    assert window.details.isHidden()
 
 
 def test_favorites_view_preserves_scroll_on_unfavorite(
@@ -1540,19 +1547,19 @@ def test_apply_button_follows_wallpaper_type(media_window: WallpaperWindow) -> N
     window = media_window
 
     window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
-    assert window.apply_button.isEnabled()
-    assert window.apply_button.toolTip() == ""
+    assert window.details.apply_button.isEnabled()
+    assert window.details.apply_button.toolTip() == ""
 
     window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
-    assert window.apply_button.isEnabled()
-    assert window.apply_button.toolTip() == ""
+    assert window.details.apply_button.isEnabled()
+    assert window.details.apply_button.toolTip() == ""
 
     window.select_wallpaper(card_named(window, "still.png").wallpaper)
-    assert window.apply_button.isEnabled()
-    assert window.apply_button.toolTip() == ""
+    assert window.details.apply_button.isEnabled()
+    assert window.details.apply_button.toolTip() == ""
 
-    window.clear_preview()
-    assert window.apply_button.toolTip() == ""
+    window.clear_selection()
+    assert window.details.apply_button.toolTip() == ""
 
 
 def test_card_menu_can_apply_every_type(media_window: WallpaperWindow) -> None:
@@ -1584,17 +1591,17 @@ def test_sound_checkbox_is_only_shown_for_videos(media_window: WallpaperWindow) 
     window.show()
 
     window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
-    assert window.sound_check.isVisible()
-    assert not window.sound_check.isChecked()  # sound is off by default
-    assert "window is active" in window.sound_check.toolTip()
+    assert window.details.sound_check.isVisible()
+    assert not window.details.sound_check.isChecked()  # sound is off by default
+    assert "window is active" in window.details.sound_check.toolTip()
 
     for name in ("still.png", "loop.gif"):
         window.select_wallpaper(card_named(window, name).wallpaper)
-        assert not window.sound_check.isVisible()
+        assert not window.details.sound_check.isVisible()
 
     window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
-    window.clear_preview()
-    assert not window.sound_check.isVisible()
+    window.clear_selection()
+    assert not window.details.sound_check.isVisible()
 
 
 @pytest.mark.parametrize("sound", [False, True])
@@ -1604,23 +1611,23 @@ def test_apply_selected_plays_a_video_with_the_sound_setting(
     calls = record_applies(monkeypatch)
 
     media_window.select_wallpaper(card_named(media_window, "clip.mp4").wallpaper)
-    media_window.sound_check.setChecked(sound)
+    media_window.details.sound_check.setChecked(sound)
     media_window.apply_selected()
 
     assert calls == [("apply", "clip.mp4", sound), ("theme", "clip.mp4")]
-    assert media_window.apply_button.text() == "Applied!"
+    assert media_window.details.apply_button.text() == "Applied!"
 
 
 def test_sound_setting_is_remembered(
     db: LibraryDatabase, media_window: WallpaperWindow, isolated_settings: Path
 ) -> None:
-    media_window.sound_check.setChecked(True)
+    media_window.details.sound_check.setChecked(True)
 
     assert json.loads(isolated_settings.read_text()) == {"video_sound": True}
 
     again = WallpaperWindow(db)
     try:
-        assert again.sound_check.isChecked()
+        assert again.details.sound_check.isChecked()
     finally:
         again.close()
         again.deleteLater()
@@ -1634,10 +1641,10 @@ def test_changing_sound_invites_to_apply_again(
     media_window.select_wallpaper(card_named(media_window, "clip.mp4").wallpaper)
     media_window.apply_selected()
 
-    media_window.sound_check.setChecked(True)
+    media_window.details.sound_check.setChecked(True)
 
     # The running video keeps its mode until applied again.
-    assert media_window.apply_button.text() == "Apply wallpaper"
+    assert media_window.details.apply_button.text() == "Apply wallpaper"
 
 
 def test_unreadable_settings_fall_back_to_no_sound(
@@ -1647,7 +1654,7 @@ def test_unreadable_settings_fall_back_to_no_sound(
 
     again = WallpaperWindow(db)
     try:
-        assert not again.sound_check.isChecked()
+        assert not again.details.sound_check.isChecked()
     finally:
         again.close()
         again.deleteLater()
@@ -1677,7 +1684,7 @@ def test_apply_selected_applies_a_gif_and_its_theme(
     assert calls == [("apply", "loop.gif"), ("theme", "loop.gif")]
     assert cursors == [True]  # busy cursor while awww works...
     assert QApplication.overrideCursor() is None  # ...and restored after
-    assert media_window.apply_button.text() == "Applied!"
+    assert media_window.details.apply_button.text() == "Applied!"
 
 
 def test_apply_error_restores_the_cursor_before_the_message(
@@ -1704,17 +1711,17 @@ def test_apply_error_restores_the_cursor_before_the_message(
     media_window.apply_selected()
 
     assert shown == [("Wallpaper error", "Animated wallpapers need awww", True)]
-    assert media_window.apply_button.text() == "Apply wallpaper"
+    assert media_window.details.apply_button.text() == "Apply wallpaper"
 
 
 def test_gif_preview_is_animated(media_window: WallpaperWindow) -> None:
     media_window.select_wallpaper(card_named(media_window, "loop.gif").wallpaper)
 
-    movie = media_window.preview.movie
+    movie = media_window.details.preview.movie
     assert movie is not None and movie.frameCount() == 3
-    assert media_window.preview.currentWidget() is media_window.preview.movie_label
-    assert media_window.resolution_label.text() == "Resolution  64 × 40"
-    assert media_window.format_label.text() == "Format  GIF"
+    assert media_window.details.preview.currentWidget() is media_window.details.preview.movie_label
+    assert media_window.details.resolution_label.text() == "64 × 40"
+    assert media_window.details.format_label.text() == "GIF"
 
 
 def test_gif_card_has_a_thumbnail(media_window: WallpaperWindow, wait_until) -> None:
@@ -1731,14 +1738,15 @@ def test_video_preview_plays_and_shows_details(
     media_window.select_wallpaper(card.wallpaper)
 
     # Until the first frame, only what the file name says is known.
-    assert media_window.resolution_label.text() == "Resolution —"
-    assert media_window.format_label.text() == "Format  MP4"
-    assert media_window.size_label.text().startswith("File size  0.0")
+    assert media_window.details.resolution_label.text() == "—"
+    assert media_window.details.format_label.text() == "MP4"
+    assert media_window.details.size_label.text().startswith("0.0")
 
-    assert wait_until(lambda: media_window.preview.is_playing_video)
-    assert media_window.preview.currentWidget() is media_window.preview.video_widget
-    assert media_window.resolution_label.text() == "Resolution  128 × 72"
-    assert media_window.format_label.text() == "Format  MP4 · H264 · 0:02"
+    assert wait_until(lambda: media_window.details.preview.is_playing_video)
+    assert media_window.details.preview.currentWidget() is media_window.details.preview.video_widget
+    assert media_window.details.resolution_label.text() == "128 × 72"
+    assert media_window.details.codec_label.text() == "H264"
+    assert media_window.details.duration_label.text() == "0:02"
 
 
 def test_video_is_never_decoded_as_an_image(
@@ -2080,18 +2088,18 @@ def test_animated_webp_can_be_applied_from_the_window(
     window = open_window(webp_library)
 
     window.select_wallpaper(card_named(window, "anim.webp").wallpaper)
-    assert window.apply_button.isEnabled()
-    assert window.apply_button.toolTip() == ""
+    assert window.details.apply_button.isEnabled()
+    assert window.details.apply_button.toolTip() == ""
 
     menu = window.build_card_menu(card_named(window, "anim.webp").wallpaper)
     assert menu_action(menu, "Apply wallpaper").isEnabled() is True
 
     window.select_wallpaper(card_named(window, "still.webp").wallpaper)
-    assert window.apply_button.isEnabled()
+    assert window.details.apply_button.isEnabled()
 
 
 def test_animated_webp_is_animated_in_the_preview(
-    webp_library: LibraryDatabase, open_window
+    webp_library: LibraryDatabase, open_window, wait_until
 ) -> None:
     from PySide6.QtGui import QMovie
 
@@ -2099,14 +2107,14 @@ def test_animated_webp_is_animated_in_the_preview(
 
     for name in ("anim.webp", "LOUD.WEBP"):
         window.select_wallpaper(card_named(window, name).wallpaper)
-        movie = window.preview.movie
+        movie = window.details.preview.movie
         assert movie is not None and movie.state() == QMovie.MovieState.Running
-        assert window.resolution_label.text() == "Resolution  64 × 40"
-        assert window.format_label.text() == "Format  WEBP"
+        assert window.details.resolution_label.text() == "64 × 40"
+        assert window.details.format_label.text() == "WEBP"
 
     window.select_wallpaper(card_named(window, "still.webp").wallpaper)
-    assert window.preview.movie is None
-    assert not window.preview_image.pixmap().isNull()
+    assert window.details.preview.movie is None
+    assert wait_until(lambda: not window.details.preview.image_label.pixmap().isNull())
 
 
 def test_reclassified_webp_is_animated_after_the_sync(
@@ -2133,8 +2141,8 @@ def test_reclassified_webp_is_animated_after_the_sync(
     assert card.wallpaper.id == record.id
     assert type_badge_text(card.wallpaper) == "WEBP"
     window.select_wallpaper(card.wallpaper)
-    assert window.preview.movie.state() == QMovie.MovieState.Running
-    assert window.apply_button.isEnabled()
+    assert window.details.preview.movie.state() == QMovie.MovieState.Running
+    assert window.details.apply_button.isEnabled()
 
 
 # --------------------------------------------------
@@ -2160,19 +2168,20 @@ def no_player_active(window: WallpaperWindow) -> bool:
 
 @pytest.mark.parametrize("name", ["a.png", "b.jpg", "c.jpeg", "d.webp", "e.bmp"])
 def test_still_image_preview_is_unchanged(
-    qapp: QApplication, db: LibraryDatabase, tmp_path: Path, make_image, open_window, name
+    qapp: QApplication, db: LibraryDatabase, tmp_path: Path, make_image, open_window,
+    wait_until, name
 ) -> None:
     db.add_wallpaper(make_image(tmp_path / name), "image")
     window = open_window(db)
 
     window.select_wallpaper(cards(window)[0].wallpaper)
 
-    assert not window.preview_image.pixmap().isNull()
-    assert window.preview.currentWidget() is window.preview_image
-    assert window.resolution_label.text() == "Resolution  64 × 40"
-    assert window.format_label.text() == f"Format  {Path(name).suffix[1:].upper()}"
-    assert window.apply_button.isEnabled()
-    assert window.preview.player is None and window.preview.movie is None
+    assert wait_until(lambda: not window.details.preview.image_label.pixmap().isNull())
+    assert window.details.preview.currentWidget() is window.details.preview.image_label
+    assert window.details.resolution_label.text() == "64 × 40"
+    assert window.details.format_label.text() == f"{Path(name).suffix[1:].upper()}"
+    assert window.details.apply_button.isEnabled()
+    assert window.details.preview.player is None and window.details.preview.movie is None
     assert all_players(window) == []
 
 
@@ -2181,14 +2190,14 @@ def test_selecting_another_card_stops_the_video(
 ) -> None:
     window = open_window(video_library)
     window.select_wallpaper(card_named(window, "h264.mp4").wallpaper)
-    assert wait_until(lambda: window.preview.is_playing_video)
-    player = window.preview.player
+    assert wait_until(lambda: window.details.preview.is_playing_video)
+    player = window.details.preview.player
 
     window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
 
-    assert window.preview.player is None
+    assert window.details.preview.player is None
     assert player.source().isEmpty()
-    assert window.preview.movie is not None
+    assert window.details.preview.movie is not None
 
 
 def test_changing_view_stops_the_preview(
@@ -2196,12 +2205,13 @@ def test_changing_view_stops_the_preview(
 ) -> None:
     window = open_window(video_library)
     window.select_wallpaper(card_named(window, "vp9.webm").wallpaper)
-    assert wait_until(lambda: window.preview.is_playing_video)
+    assert wait_until(lambda: window.details.preview.is_playing_video)
 
     window.select_favorites()
 
-    assert window.preview.player is None
-    assert window.preview_image.text() == "Select a wallpaper"
+    assert window.details.preview.player is None
+    assert window.details.preview.image_label.text() == ""
+    assert window.details.isHidden()
 
 
 def test_closing_during_playback_leaves_no_active_player(
@@ -2209,13 +2219,13 @@ def test_closing_during_playback_leaves_no_active_player(
 ) -> None:
     window = open_window(video_library)
     window.select_wallpaper(card_named(window, "h264.mp4").wallpaper)
-    assert wait_until(lambda: window.preview.is_playing_video)
+    assert wait_until(lambda: window.details.preview.is_playing_video)
     wait_until(lambda: thumbnails_done(window))
     assert len(all_players(window)) == 2
 
     window.close()
 
-    assert window.preview.player is None
+    assert window.details.preview.player is None
     assert no_player_active(window)
     flush_deferred_deletes()
     # Only the (stopped, empty) thumbnail player is left.
@@ -2232,10 +2242,11 @@ def test_rapid_selection_in_the_window(
     for name in names:
         window.select_wallpaper(card_named(window, name).wallpaper)
 
-    assert wait_until(lambda: window.preview.is_playing_video)
-    assert window.preview_name.text() == "vp9.webm"
-    assert window.format_label.text() == "Format  WEBM · VP9 · 0:02"
-    assert window.preview.current_path == card_named(window, "vp9.webm").wallpaper.path
+    assert wait_until(lambda: window.details.preview.is_playing_video)
+    assert window.details.name_label.text() == "vp9.webm"
+    assert window.details.codec_label.text() == "VP9"
+    assert window.details.duration_label.text() == "0:02"
+    assert window.details.preview.current_path == card_named(window, "vp9.webm").wallpaper.path
 
 
 def test_late_video_details_do_not_overwrite_a_newer_selection(
@@ -2247,10 +2258,12 @@ def test_late_video_details_do_not_overwrite_a_newer_selection(
     old = card_named(window, "h264.mp4").wallpaper
     window.select_wallpaper(card_named(window, "still.png").wallpaper)
 
-    window.on_preview_video_started(old.path, VideoInfo(1920, 1080, 5000, "H264"))
+    window.details.preview.video_started.emit(
+        old.path, VideoInfo(1920, 1080, 5000, "H264")
+    )
 
-    assert window.resolution_label.text() == "Resolution  64 × 40"
-    assert window.format_label.text() == "Format  PNG"
+    assert window.details.resolution_label.text() == "64 × 40"
+    assert window.details.format_label.text() == "PNG"
 
 
 def test_definitive_preview_failure_updates_a_card_without_thumbnail(
@@ -2283,11 +2296,11 @@ def test_av1_preview_shows_a_generic_message(
     window = open_window(video_library)
     window.select_wallpaper(card_named(window, "av1.mkv").wallpaper)
 
-    assert wait_until(lambda: window.preview_image.text().startswith("Video cannot be previewed"))
-    assert "AV1" not in window.preview_image.text()
-    assert window.resolution_label.text() == "Resolution —"
+    assert wait_until(lambda: window.details.preview.image_label.text().startswith("Video cannot be previewed"))
+    assert "AV1" not in window.details.preview.image_label.text()
+    assert window.details.resolution_label.text() == "—"
     # mpv decodes AV1 (dav1d) even though the Qt preview cannot.
-    assert window.apply_button.isEnabled()
+    assert window.details.apply_button.isEnabled()
 
 
 def test_video_file_is_released_before_deletion(
@@ -2302,13 +2315,13 @@ def test_video_file_is_released_before_deletion(
     window = open_window(video_library)
     clip = card_named(window, "h264.mp4").wallpaper
     window.select_wallpaper(clip)
-    assert wait_until(lambda: window.preview.is_playing_video)
-    player = window.preview.player
+    assert wait_until(lambda: window.details.preview.is_playing_video)
+    player = window.details.preview.player
     seen = []
     real_delete = window_module.delete_wallpaper_permanently
 
     def checking_delete(db, wallpaper_id):
-        seen.append((window.preview.player, player.source().isEmpty()))
+        seen.append((window.details.preview.player, player.source().isEmpty()))
         return real_delete(db, wallpaper_id)
 
     monkeypatch.setattr(window_module, "delete_wallpaper_permanently", checking_delete)
@@ -2338,7 +2351,7 @@ def adding(window: WallpaperWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_add_button_is_in_the_header(window: WallpaperWindow) -> None:
-    assert window.add_button.text() == "Add wallpaper"
+    assert window.add_button.text() == "Add"
     assert window.add_button.isEnabled()
 
 
@@ -2367,7 +2380,7 @@ def test_adding_an_image_refreshes_the_gallery(
 
     card = card_named(window, "new.png")
     assert wait_until(lambda: card.has_picture)
-    assert window.count_label.text() == "Added 1 wallpaper"
+    assert window.status_bar.message() == "Added 1 wallpaper"
     assert prompts.import_reports == []  # nothing to report
     assert (window.library_dir / "new.png").exists()
 
@@ -2388,8 +2401,8 @@ def test_adding_a_gif_and_a_video(adding, prompts, make_image, wait_until) -> No
     assert type_badge_text(clip.wallpaper) == "VIDEO"
     assert wait_until(lambda: clip.has_picture)
     window.select_wallpaper(clip.wallpaper)
-    assert window.apply_button.isEnabled()
-    assert window.count_label.text() == "Added 2 wallpapers"
+    assert window.details.apply_button.isEnabled()
+    assert window.status_bar.message() == "Added 2 wallpapers"
 
 
 def test_adding_never_applies_a_wallpaper(
@@ -2452,7 +2465,7 @@ def test_duplicate_of_an_existing_wallpaper_is_reported(
     (report,) = prompts.import_reports
     ((path, existing),) = report.duplicates
     assert (path.name, existing.filename) == ("copy-of-a.png", "a.png")
-    assert window.count_label.text() == "Nothing added"
+    assert window.status_bar.message() == "Nothing added"
 
 
 def test_duplicates_and_failures_are_reported(adding, prompts, make_image) -> None:
@@ -2471,7 +2484,7 @@ def test_duplicates_and_failures_are_reported(adding, prompts, make_image) -> No
     assert [w.filename for w in report.added] == ["good.png"]
     assert [p.name for p, _ in report.duplicates] == ["twin.png"]
     assert [p.name for p, _ in report.failed] == ["broken.jpg"]
-    assert window.count_label.text() == "Added 1 wallpaper"
+    assert window.status_bar.message() == "Added 1 wallpaper"
 
 
 def test_nothing_added_is_said(adding, prompts) -> None:
@@ -2482,7 +2495,7 @@ def test_nothing_added_is_said(adding, prompts) -> None:
 
     window.add_button.click()
 
-    assert window.count_label.text() == "Nothing added"
+    assert window.status_bar.message() == "Nothing added"
     assert len(prompts.import_reports) == 1
 
 
@@ -2512,7 +2525,7 @@ def test_adding_from_favorites_adds_no_favorite_and_no_collection(
     assert not new.is_favorite
     assert db.get_wallpaper_collections(new.id) == []
     assert card_names(window) == []  # still the Favorites view
-    assert window.count_label.text() == "Added 1 wallpaper (see All wallpapers)"
+    assert window.status_bar.message() == "Added 1 wallpaper (see All wallpapers)"
 
 
 def test_adding_keeps_existing_favorites_and_collections(
@@ -2647,10 +2660,10 @@ def assert_panel_is_readable(scroll: PanelScrollArea) -> None:
 
     assert content.width() <= viewport.width()
 
-    for above, below in zip(widgets, widgets[1:]):
-        assert above.geometry().bottom() < below.geometry().top(), (
-            f"{above.objectName() or type(above).__name__} overlaps "
-            f"{below.objectName() or type(below).__name__}"
+    for first, second in combinations(widgets, 2):
+        assert not first.geometry().intersects(second.geometry()), (
+            f"{first.objectName() or type(first).__name__} overlaps "
+            f"{second.objectName() or type(second).__name__}"
         )
 
     for widget in widgets:
@@ -2658,7 +2671,7 @@ def assert_panel_is_readable(scroll: PanelScrollArea) -> None:
         if isinstance(widget, QPushButton):
             assert widget.height() >= widget.minimumSizeHint().height()
             shown = getattr(widget, "displayed_text", widget.text)()
-            assert shown.strip()
+            assert shown.strip() or widget.accessibleName()
         else:
             assert widget.height() >= min(
                 widget.minimumSizeHint().height(), widget.fontMetrics().height()
@@ -2683,10 +2696,10 @@ def assert_reachable(scroll: PanelScrollArea, widget) -> None:
 
 
 def assert_apply_is_pinned(window: WallpaperWindow) -> None:
-    """The preview's Apply button is whole, whatever the panel scrolls to."""
+    """The panel's Apply button is whole, whatever the panel scrolls to."""
 
-    button = window.apply_button
-    panel = window.preview_panel
+    button = window.details.apply_button
+    panel = window.details
     bar = panel_scroll(panel).verticalScrollBar()
 
     for position in (bar.minimum(), bar.maximum()):
@@ -2694,8 +2707,8 @@ def assert_apply_is_pinned(window: WallpaperWindow) -> None:
         settle()
         assert button.visibleRegion().boundingRect() == button.rect()
         place = QRect(button.mapTo(panel, QPoint(0, 0)), button.size())
-        assert place.right() == panel.width() - 1 - 16  # border + margin
-        assert place.bottom() == panel.height() - 1 - 16
+        assert place.right() == panel.width() - 1 - 20  # margin
+        assert place.bottom() == panel.height() - 1 - 20
 
 
 def assert_grid_fits(window: WallpaperWindow) -> None:
@@ -2709,7 +2722,7 @@ def assert_grid_fits(window: WallpaperWindow) -> None:
 
 @pytest.mark.parametrize(
     ("width", "height", "columns"),
-    [(1150, 720, 3), (1280, 720, 3), (1920, 1080, 3)],
+    [(1150, 720, 3), (1280, 720, 3), (1440, 900, 3), (1920, 1080, 3)],
 )
 def test_large_window_layout(
     layout_library: LibraryDatabase, open_window, width: int, height: int, columns: int
@@ -2717,41 +2730,81 @@ def test_large_window_layout(
     window = open_window(layout_library)
     show_at(window, width, height)
 
-    # Same panel geometry as before the panels could scroll.
-    assert window.sidebar.geometry() == QRect(12, 12, 175, height - 24)
-    assert window.preview_panel.geometry() == QRect(width - 12 - 285, 12, 285, height - 24)
+    # Edge to edge, the gallery between the two panels.
+    assert window.sidebar.geometry() == QRect(0, 0, 232, height)
+    assert window.gallery.geometry() == QRect(232, 0, width - 232 - 320, height)
+    assert window.details.geometry() == QRect(width - 320, 0, 320, height)
 
-    for panel in (window.sidebar, window.preview_panel):
+    for panel in (window.sidebar, window.details):
         scroll = panel_scroll(panel)
         assert not scroll.verticalScrollBar().isVisible()
         assert_panel_is_readable(scroll)
 
-    # Long names are still elided to the panel's width.
-    long_name = next(
-        b for b in window.collection_buttons.values() if "long" in b.text()
-    )
-    assert long_name.displayed_text().endswith("…")
-
     assert window.grid.visible_columns == columns
     assert_grid_fits(window)
-
-    # The narrow-layout buttons are hidden and take no room.
-    assert not window.narrow_layout
-    assert not window.details_button.isVisible()
-    assert not window.quick_apply_button.isVisible()
-    assert not window.back_button.isVisible()
-    assert window.add_button.text() == "Add wallpaper"
+    assert_header_is_readable(window)
     assert_apply_is_pinned(window)
-    first = stacked_widgets(panel_scroll(window.preview_panel))[0]
-    assert first.text() == "PREVIEW" and first.y() == 20
-    header_right = window.add_button.mapTo(window.gallery, QPoint(window.add_button.width(), 0))
-    search_right = window.search_input.mapTo(
-        window.gallery, QPoint(window.search_input.width(), 0)
-    )
-    slider = window.columns_slider
-    slider_right = slider.mapTo(window.gallery, QPoint(slider.width(), 0))
-    assert header_right.x() == slider_right.x()
-    assert search_right.x() < slider.mapTo(window.gallery, QPoint(0, 0)).x()
+
+    # Only for narrow windows, or without the panel's own button.
+    assert not window.menu_button.isVisible()
+    assert not window.quick_apply_button.isVisible()
+
+
+def header_widgets(window: WallpaperWindow) -> list:
+    return [
+        widget
+        for widget in (
+            window.menu_button,
+            window.page_title,
+            window.count_label,
+            window.collection_button,
+            window.search_input,
+            window.columns_slider,
+            window.quick_apply_button,
+            window.add_button,
+        )
+        if widget.isVisible()
+    ]
+
+
+def assert_header_is_readable(window: WallpaperWindow) -> None:
+    """Nothing overlaps or leaves the window; the title keeps some room."""
+
+    widgets = header_widgets(window)
+    places = [
+        QRect(widget.mapTo(window.gallery, QPoint(0, 0)), widget.size())
+        for widget in widgets
+    ]
+
+    for index, place in enumerate(places):
+        assert window.gallery.rect().contains(place), widgets[index]
+        assert place.bottom() < window.gallery_pages.y()
+        for other in places[index + 1:]:
+            assert not place.intersects(other)
+
+    assert window.page_title.width() >= 80
+    assert window.search_input.width() >= 190
+
+
+@pytest.mark.parametrize("width", [520, 617, 699, 700, 899, 900, 951, 952, 1100, 1271, 1272])
+@pytest.mark.parametrize("panel", [True, False])
+def test_header_fits_at_every_width(
+    layout_library: LibraryDatabase, open_window, width: int, panel: bool
+) -> None:
+    """In a collection, with every button the header can have."""
+
+    window = open_window(layout_library)
+    window.select_collection(layout_library.list_collections()[0].id)
+    show_at(window, width, 500)
+
+    if not panel:
+        window.close_panel()
+        settle()
+        assert window.quick_apply_button.isVisible()
+
+    assert window.collection_button.isVisible()
+    assert_header_is_readable(window)
+    assert_grid_fits(window)
 
 
 def test_texts_show_the_background_of_their_panel(
@@ -2761,18 +2814,18 @@ def test_texts_show_the_background_of_their_panel(
 
     window = open_window(layout_library)
     show_at(window, 1250, 800)
-    window.sound_check.show()  # normally only for videos
+    window.details.sound_check.show()  # normally only for videos
     settle()
 
     panel = theme.FALLBACK.surface
     expected = [
         (widget, panel)
-        for side in (window.sidebar, window.preview_panel)
+        for side in (window.sidebar, window.details)
         for widget in stacked_widgets(panel_scroll(side))
-        if isinstance(widget, (QLabel, QCheckBox))
+        if isinstance(widget, QLabel)
     ]
-    assert window.sound_check in [widget for widget, _ in expected]
-    expected.append((window.preview, panel))  # outside its rounded corners
+    expected.append((window.details.sound_check, panel))
+    expected.append((window.details.preview, panel))  # outside its rounded corners
 
     picture = window.grab().toImage()
 
@@ -2790,7 +2843,7 @@ def test_panel_scroll_bars_have_no_dark_strip(
     force_size(window, 950, 316)
     picture = window.grab().toImage()
 
-    for panel in (window.sidebar, window.preview_panel):
+    for panel in (window.sidebar, window.details):
         bar = panel_scroll(panel).verticalScrollBar()
         assert bar.isVisible()
         # The bar's outer edge, half-way down: beside the handle.
@@ -2798,41 +2851,39 @@ def test_panel_scroll_bars_have_no_dark_strip(
         assert picture.pixelColor(edge).name() == theme.FALLBACK.surface
 
 
-def test_sidebar_shows_the_version(db: LibraryDatabase, open_window) -> None:
-    window = open_window(db)
-    texts = [label.text() for label in window.sidebar.findChildren(QLabel)]
+def test_sidebar_title_tells_the_version(db: LibraryDatabase, open_window) -> None:
+    title = open_window(db).sidebar.findChild(QLabel, "AppTitle")
 
-    assert f"Version {__version__}" in texts
+    assert title.text() == "Wallpapers"
+    assert title.toolTip() == f"Wallpaper Manager {__version__}"
 
 
 def test_short_tile_scrolls_the_panels_instead_of_overlapping(
     layout_library: LibraryDatabase, open_window
 ) -> None:
     window = open_window(layout_library)
-    force_size(window, 950, 490)
+    force_size(window, 950, 316)
 
     sidebar = panel_scroll(window.sidebar)
-    preview = panel_scroll(window.preview_panel)
+    preview = panel_scroll(window.details)
 
-    # The preview column (media, name, metadata, two buttons) needs more
-    # than 466 px: it scrolls.
     assert preview.verticalScrollBar().isVisible()
 
     for scroll in (sidebar, preview):
         assert_panel_is_readable(scroll)
 
     # The fixed-width media preview is never clipped by the scroll bar.
-    media = window.preview
+    media = window.details.preview
     right = media.mapTo(preview.viewport(), QPoint(media.width(), 0)).x()
     assert right <= preview.viewport().width()
 
     assert_apply_is_pinned(window)
-    assert_reachable(preview, window.favorite_button)
+    assert_reachable(preview, window.details.collections_label)
     for button in (
-        window.all_button,
-        window.favorites_button,
-        *window.collection_buttons.values(),
-        window.new_collection_button,
+        window.sidebar.all_button,
+        window.sidebar.favorites_button,
+        *window.sidebar.collection_buttons.values(),
+        window.sidebar.new_collection_button,
     ):
         assert_reachable(sidebar, button)
 
@@ -2852,7 +2903,7 @@ def test_many_collections_scroll_in_the_sidebar(
     assert sidebar.verticalScrollBar().isVisible()
     assert_panel_is_readable(sidebar)
 
-    for button in (*window.collection_buttons.values(), window.new_collection_button):
+    for button in (*window.sidebar.collection_buttons.values(), window.sidebar.new_collection_button):
         assert_reachable(sidebar, button)
 
 
@@ -2860,10 +2911,10 @@ def test_panel_scroll_bar_comes_and_goes_with_the_height(
     layout_library: LibraryDatabase, open_window
 ) -> None:
     window = open_window(layout_library)
-    preview = panel_scroll(window.preview_panel)
-    margins = QMargins(15, 20, 15, 0)  # as declared in build_preview()
+    preview = panel_scroll(window.details)
+    margins = QMargins(20, 20, 20, 0)  # as declared in details.py
 
-    force_size(window, 950, 490)
+    force_size(window, 950, 316)
     assert preview.verticalScrollBar().isVisible()
     assert preview.widget().layout().contentsMargins().right() < margins.right()
 
@@ -2883,8 +2934,8 @@ def test_columns_follow_the_viewport_when_shrinking_and_growing(
     assert window.grid.visible_columns == 5
     assert_grid_fits(window)
 
-    show_at(window, 950, 720)
-    assert window.grid.visible_columns == 3
+    show_at(window, 950, 720)  # beside the open panel
+    assert window.grid.visible_columns == 2
     assert_grid_fits(window)
 
     show_at(window, 1920, 1080)
@@ -2904,7 +2955,7 @@ def test_gallery_never_scrolls_horizontally(
 
 
 # --------------------------------------------------
-# Narrow window: the preview replaces the gallery on demand
+# Details panel: opened by a click, closed on request
 # --------------------------------------------------
 
 NARROW_SIZES = [(640, 480), (614, 312), (520, 300)]
@@ -2919,24 +2970,422 @@ def card_menu_texts(window: WallpaperWindow, card) -> list[str]:
     return [a.text() for a in window.build_card_menu(card.wallpaper).actions()]
 
 
-def test_wide_layout_threshold(layout_library: LibraryDatabase, open_window) -> None:
-    from wallpaper_manager.window import WIDE_LAYOUT_MIN_WIDTH
+def show_unselected(window: WallpaperWindow, width: int, height: int) -> None:
+    window.show()
+    window.resize(width, height)
+    settle()
+
+
+def test_only_a_click_opens_the_details(
+    layout_library: LibraryDatabase, open_window, wait_until, monkeypatch
+) -> None:
+    class ClosedMenu:
+        def exec(self, position): ...
+        def deleteLater(self): ...
 
     window = open_window(layout_library)
+    show_unselected(window, 1280, 720)
+    assert not window.details.isVisible()
+    assert window.gallery.width() == 1280 - 232
+    assert window.grid.hasFocus()
+    assert not window.quick_apply_button.isVisible()
 
-    # At the threshold, the three panels and one card column still fit.
-    show_at(window, WIDE_LAYOUT_MIN_WIDTH, 600)
-    assert not window.narrow_layout
-    assert window.preview_panel.isVisible() and window.gallery.isVisible()
-    assert window.grid.visible_columns == 1
-    assert_grid_fits(window)
-    assert_inside_window(window, window.preview_panel)
+    # The arrow keys select, but do not open.
+    QTest.keyClick(window.grid, Qt.Key.Key_Right)
+    assert wait_until(lambda: window.selected_wallpaper is not None)
+    assert not window.details.isVisible()
+    assert window.quick_apply_button.isVisible()
 
-    # One pixel less: the preview is hidden.
-    show_at(window, WIDE_LAYOUT_MIN_WIDTH - 1, 600)
-    assert window.narrow_layout
-    assert not window.preview_panel.isVisible()
-    assert window.details_button.isVisible()
+    # Neither does the right button.
+    monkeypatch.setattr(window, "build_card_menu", lambda wallpaper: ClosedMenu())
+    window.show_card_menu(cards(window)[2].wallpaper, QPoint(0, 0))
+    assert window.selected_wallpaper.id == cards(window)[2].id
+    assert not window.details.isVisible()
+
+    cards(window)[1].click()
+    settle()
+    assert window.details.isVisible()
+    assert window.gallery.width() == 1280 - 232 - 320
+    assert not window.quick_apply_button.isVisible()
+    assert window.details.name_label.text() == cards(window)[1].wallpaper.filename
+
+
+@pytest.mark.parametrize("how", ["button", "escape"])
+@pytest.mark.parametrize("width", [1280, 850, 600])
+def test_closing_the_details(
+    layout_library: LibraryDatabase, open_window, how: str, width: int
+) -> None:
+    window = open_window(layout_library)
+    show_unselected(window, width, 600)
+    whole = window.gallery.width()
+    card = cards(window)[1]
+    card.click()
+    settle()
+
+    if how == "button":
+        window.details.close_button.click()
+    else:
+        QTest.keyClick(window.grid, Qt.Key.Key_Escape)
+    settle()
+
+    assert not window.details.isVisible()
+    assert window.gallery.width() == whole
+    assert window.grid.hasFocus()
+    assert card.selected and window.selected_wallpaper.id == card.id
+    assert window.quick_apply_button.isVisible()
+    assert_inside_window(window, window.quick_apply_button)
+
+    # It stays closed for the arrow keys, and a click opens it again.
+    QTest.keyClick(window.grid, Qt.Key.Key_Left)
+    window.preview_browsed_wallpaper()
+    assert not window.details.isVisible()
+    card.click()
+    assert window.details.isVisible()
+
+
+def test_escape_in_the_search_closes_nothing(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    show_at(window, 1280, 720)
+    window.search_input.setFocus()
+    QTest.keyClicks(window.search_input, "wall")
+
+    QTest.keyClick(window.search_input, Qt.Key.Key_Escape)
+
+    assert window.grid.hasFocus()
+    assert window.details.isVisible()
+    assert window.search_input.text() == "wall"
+
+
+def test_the_clicked_image_stays_in_view(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    window.columns_slider.setValue(6)
+    show_unselected(window, 900, 316)
+    window.grid.scrollToBottom()
+    card = cards(window)[-1]
+
+    card.click()
+    settle()
+
+    assert window.grid.viewport().rect().contains(card.rect)
+
+
+@pytest.mark.parametrize("width", [1280, 850, 640])
+def test_double_click_whose_first_click_opens_the_panel(
+    layout_library: LibraryDatabase, open_window, monkeypatch, width: int
+) -> None:
+    """The second click may land on a button of the panel: it must not count."""
+
+    calls = record_applies(monkeypatch)
+    window = open_window(layout_library)
+    show_unselected(window, width, 600)
+    card = cards(window)[1]
+    name = card.wallpaper.filename
+
+    card.click()
+    settle()
+    button = window.details.favorite_button
+    for kind in (QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease):
+        centre = QPointF(button.rect().center())
+        QCoreApplication.sendEvent(
+            button,
+            QMouseEvent(
+                kind, centre, button.mapToGlobal(centre), Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+
+    assert calls == [("apply", name, False), ("theme", name)]
+    assert not layout_library.get_wallpaper(card.id).is_favorite
+    assert not window.double_click_timer.isActive()
+
+
+def test_panel_buttons_work_after_the_double_click_time(
+    layout_library: LibraryDatabase, open_window, monkeypatch, wait_until
+) -> None:
+    calls = record_applies(monkeypatch)
+    window = open_window(layout_library)
+    show_unselected(window, 1280, 720)
+    card = cards(window)[1]
+    card.click()
+    assert wait_until(lambda: not window.double_click_timer.isActive())
+
+    QTest.mouseDClick(window.details.name_label, Qt.MouseButton.LeftButton)
+    assert calls == []
+
+    QTest.mouseClick(window.details.favorite_button, Qt.MouseButton.LeftButton)
+    assert layout_library.get_wallpaper(card.id).is_favorite
+
+
+# --------------------------------------------------
+# Keyboard shortcuts and the bar under the gallery
+# --------------------------------------------------
+
+
+def press(window: WallpaperWindow, key, text: str = "", modifiers=None, repeat=False) -> None:
+    """A key press on the focused widget, going up as in the real window."""
+
+    QCoreApplication.sendEvent(
+        window.focusWidget() or window,
+        QKeyEvent(
+            QEvent.Type.KeyPress, key, modifiers or Qt.KeyboardModifier.NoModifier,
+            text, repeat,
+        ),
+    )
+
+
+@pytest.fixture
+def keyboard(
+    layout_library: LibraryDatabase, open_window, monkeypatch: pytest.MonkeyPatch
+) -> tuple[WallpaperWindow, list]:
+    calls = record_applies(monkeypatch)
+    window = open_window(layout_library)
+    show_unselected(window, 1280, 720)
+    return window, calls
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Enter])
+def test_enter_applies_the_wallpaper_the_arrows_just_reached(keyboard, key) -> None:
+    window, calls = keyboard
+    press(window, key, "\r")
+    assert calls == []  # nothing selected
+
+    cards(window)[0].click()
+    press(window, Qt.Key.Key_Right)
+    press(window, Qt.Key.Key_Right)
+    assert window.preview_timer.isActive()  # the panel does not follow yet
+    press(window, key, "\r")
+
+    name = cards(window)[2].wallpaper.filename
+    assert calls == [("apply", name, False), ("theme", name)]
+    assert window.details.name_label.text() == name
+    assert window.status_bar.message() == f"Applied “{Path(name).stem}”"
+
+    press(window, key, "\r", repeat=True)  # key held down
+    assert len(calls) == 2
+
+
+def test_f_toggles_the_favorite(keyboard, layout_library: LibraryDatabase) -> None:
+    window, _ = keyboard
+    card = cards(window)[3]
+    window.follow_selection(card.wallpaper)
+
+    press(window, Qt.Key.Key_F, "f")
+    assert layout_library.get_wallpaper(card.id).is_favorite
+    press(window, Qt.Key.Key_F, "f", Qt.KeyboardModifier.ControlModifier)
+    assert layout_library.get_wallpaper(card.id).is_favorite
+    press(window, Qt.Key.Key_F, "F", Qt.KeyboardModifier.ShiftModifier)
+    assert not layout_library.get_wallpaper(card.id).is_favorite
+    assert not window.details.isVisible()
+
+
+def test_slash_searches_and_the_field_keeps_its_keys(
+    keyboard, layout_library: LibraryDatabase
+) -> None:
+    window, calls = keyboard
+    card = cards(window)[3]
+    card.click()
+
+    # A French keyboard types "/" with Shift and another key.
+    press(window, Qt.Key.Key_Colon, "/", Qt.KeyboardModifier.ShiftModifier)
+    assert window.search_input.hasFocus()
+
+    for key, text in (
+        (Qt.Key.Key_F, "f"), (Qt.Key.Key_Slash, "/"), (Qt.Key.Key_Space, " "),
+        (Qt.Key.Key_Return, "\r"),
+    ):
+        press(window, key, text)
+    assert window.search_input.text() == "f/ "
+    assert calls == []
+    assert not layout_library.get_wallpaper(card.id).is_favorite
+
+    # Nothing matches: the grid is hidden until something does.
+    press(window, Qt.Key.Key_Escape)
+    assert window.focusWidget() is window and window.details.isVisible()
+    window.search_input.setText("wall-03")
+    assert window.grid.hasFocus()
+    window.search_input.setText("f/ ")
+    press(window, Qt.Key.Key_Slash, "/")
+    assert window.search_input.selectedText() == "f/ "
+
+
+def test_shortcuts_leave_the_buttons_alone(keyboard, layout_library) -> None:
+    window, calls = keyboard
+    card = cards(window)[3]
+    card.click()
+    button = window.details.favorite_button
+    button.setFocus()
+
+    press(window, Qt.Key.Key_Return, "\r")
+    press(window, Qt.Key.Key_F, "f")
+    assert calls == [] and not layout_library.get_wallpaper(card.id).is_favorite
+
+    QTest.keyClick(button, Qt.Key.Key_Space)
+    assert layout_library.get_wallpaper(card.id).is_favorite
+
+    press(window, Qt.Key.Key_Slash, "/")
+    assert window.search_input.hasFocus()
+
+
+def test_enter_does_not_apply_what_nobody_sees(keyboard) -> None:
+    """The search hides the selected wallpaper, and the panel is closed."""
+
+    window, calls = keyboard
+    window.follow_selection(cards(window)[0].wallpaper)
+    window.search_input.setText("wall-05")
+    window.grid.setFocus()
+
+    press(window, Qt.Key.Key_Return, "\r")
+    assert calls == []
+
+
+def test_the_grid_gets_the_focus_back(keyboard) -> None:
+    window, _ = keyboard
+    window.sidebar.favorites_button.setFocus()
+    window.sidebar.favorites_button.click()
+    assert window.grid.hasFocus()
+
+    # The panel closes with the button that had the focus.
+    cards(window)[0].click()
+    window.details.favorite_button.setFocus()
+    window.details.favorite_button.click()
+    assert not window.details.isVisible()
+    assert window.focusWidget() is window  # no favorite left
+    window.select_collection(None)
+    assert window.grid.hasFocus()
+
+
+def shown_hints(window: WallpaperWindow) -> list[str]:
+    return [label.text() for label in window.status_bar.hints if label.isVisible()]
+
+
+def test_reminders_follow_the_panel(keyboard) -> None:
+    window, _ = keyboard
+    always = ["← → Browse", "Enter Apply", "F Favorite", "/ Search"]
+    assert shown_hints(window) == always
+    cards(window)[0].click()
+    assert shown_hints(window) == [*always, "Esc Close panel"]
+    window.close_panel()
+    assert shown_hints(window) == always
+
+
+@pytest.mark.parametrize("width", [1280, 900, 899, 700, 617, 520])
+@pytest.mark.parametrize("panel", [True, False])
+def test_status_bar_fits(
+    layout_library: LibraryDatabase, open_window, width: int, panel: bool
+) -> None:
+    """The message is never under the panel, nor over a reminder."""
+
+    window = open_window(layout_library)
+    show_at(window, width, 316)
+    if not panel:
+        window.close_panel()
+
+    for message in ("", "Added to favorites", "A very long message " * 12):
+        window.show_feedback(message)
+        settle()
+        bar = window.status_bar
+        assert bar.message_label.isVisible() is bool(message)
+        labels = [w for w in (*bar.hints, bar.message_label) if w.isVisible()]
+        end = window.width() - (320 if panel else 0)
+        for label in labels:
+            place = QRect(label.mapTo(window, QPoint(0, 0)), label.size())
+            assert place.right() < end and window.rect().contains(place)
+        for first, second in combinations(labels, 2):
+            assert not first.geometry().intersects(second.geometry())
+        if message == "Added to favorites":
+            assert bar.message_label.displayed_text() == message
+
+
+# --------------------------------------------------
+# Sidebar: counts, applied wallpaper
+# --------------------------------------------------
+
+
+def counts(window: WallpaperWindow) -> dict[str, str]:
+    sidebar = window.sidebar
+    buttons = (
+        sidebar.all_button, sidebar.favorites_button, *sidebar.collection_buttons.values()
+    )
+    return {button.text(): button.note() for button in buttons}
+
+
+def test_sidebar_counts_follow_every_change(window: WallpaperWindow, populated) -> None:
+    db, space, nature = populated
+    expected = {"All wallpapers": "4", "Favorites": "0", "Nature": "1", "Space": "2"}
+    assert counts(window) == expected
+
+    d = card_named(window, "d.png").wallpaper
+    window.set_wallpaper_favorite(d, True)
+    window.add_wallpaper_to_collection(d, nature.id)
+    assert counts(window) == expected | {"Favorites": "1", "Nature": "2"}
+
+    window.select_collection(space.id)
+    window.move_wallpaper(card_named(window, "a.png").wallpaper, nature.id)
+    window.remove_wallpaper_from_current_collection(card_named(window, "b.png").wallpaper)
+    assert counts(window) == expected | {"Favorites": "1", "Nature": "3", "Space": "0"}
+
+
+def test_collections_are_chosen_from_the_details(
+    window: WallpaperWindow, populated, prompts: FakePrompts
+) -> None:
+    _, _, nature = populated
+    window.show()
+    window.select_wallpaper(card_named(window, "d.png").wallpaper)
+    assert window.details.collections_label.text() == "None"
+    prompts.picked = {nature.id}
+
+    QTest.mouseClick(window.details.collections_label, Qt.MouseButton.LeftButton)
+    assert window.details.collections_label.text() == "Nature"
+
+    QTest.keyClick(window.details.collections_label, Qt.Key.Key_Return)
+    assert len(prompts.picker_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("matugen", "title"), [(True, "Theme from"), (False, "Current wallpaper")]
+)
+def test_sidebar_names_the_applied_wallpaper(
+    window: WallpaperWindow, monkeypatch, matugen: bool, title: str
+) -> None:
+    record_applies(monkeypatch)
+    monkeypatch.setattr("wallpaper_manager.window.matugen_installed", lambda: matugen)
+    assert window.sidebar.applied_name.isHidden()
+
+    window.select_wallpaper(card_named(window, "b.png").wallpaper)
+    window.apply_selected()
+
+    assert window.sidebar.applied_title.text() == title
+    assert window.sidebar.applied_name.text() == "b"
+    assert not window.sidebar.applied_name.isHidden()
+
+
+# --------------------------------------------------
+# Narrow window: the panels cover the gallery
+# --------------------------------------------------
+
+
+def test_layout_thresholds(layout_library: LibraryDatabase, open_window) -> None:
+    window = open_window(layout_library)
+
+    show_at(window, 900, 600)
+    assert window.gallery.geometry() == QRect(232, 0, 900 - 232 - 320, 600)
+
+    # The panel covers the gallery, which keeps its width.
+    show_at(window, 899, 600)
+    assert window.gallery.geometry() == QRect(232, 0, 899 - 232, 600)
+    assert window.details.geometry() == QRect(899 - 320, 0, 320, 600)
+    assert window.details.isVisible()
+
+    show_at(window, 700, 600)
+    assert window.sidebar.isVisible() and not window.menu_button.isVisible()
+
+    show_at(window, 699, 600)
+    assert not window.sidebar.isVisible() and window.menu_button.isVisible()
+    assert window.gallery.geometry() == QRect(0, 0, 699, 600)
 
 
 def test_minimum_size_is_520_by_300(layout_library: LibraryDatabase, open_window) -> None:
@@ -2949,93 +3398,107 @@ def test_minimum_size_is_520_by_300(layout_library: LibraryDatabase, open_window
 
 
 @pytest.mark.parametrize(("width", "height"), NARROW_SIZES)
-def test_narrow_window_shows_sidebar_and_gallery(
+def test_narrow_window(
     layout_library: LibraryDatabase, open_window, width: int, height: int
 ) -> None:
     window = open_window(layout_library)
     show_at(window, width, height)  # within the minimum: no forcing needed
-
     assert (window.width(), window.height()) == (width, height)
-    assert window.narrow_layout
-    assert not window.preview_panel.isVisible()
-    assert window.gallery.isVisible()
-    assert window.details_button.isVisible() and window.details_button.isEnabled()
 
-    for widget in (
-        window.sidebar,
-        window.gallery,
-        window.page_title,
-        window.add_button,
-        window.details_button,
-        window.quick_apply_button,
-        window.search_input,
-        window.grid,
-    ):
-        assert_inside_window(window, widget)
+    assert_inside_window(window, window.details)
+    assert_panel_is_readable(panel_scroll(window.details))
+    assert_apply_is_pinned(window)
 
-    # Header buttons keep their text and do not overlap.
-    buttons = (window.add_button, window.details_button, window.quick_apply_button)
-    assert window.add_button.text() == "Add"
-    for left, right in zip(buttons, buttons[1:]):
-        assert left.geometry().right() < right.geometry().left()
-    for button in buttons:
+    window.close_panel()
+    settle()
+    assert_header_is_readable(window)
+    assert_grid_fits(window)
+    for button in (window.quick_apply_button, window.add_button):
         assert button.width() >= button.minimumSizeHint().width()
 
-    sidebar = panel_scroll(window.sidebar)
-    assert_panel_is_readable(sidebar)
-    for button in (*window.collection_buttons.values(), window.new_collection_button):
-        assert_reachable(sidebar, button)
-
-    assert window.grid.visible_columns == min(3, (window.grid.width() - 26) // 134)
-    assert_grid_fits(window)
     # Every wallpaper can be scrolled to, to its last line.
     last = cards(window)[-1]
     window.grid.scrollToBottom()
     settle()
     assert last.rect.bottom() < window.grid.viewport().height()
 
-    # Every action of the hidden preview stays in the card's menu.
+    # Every action of the hidden panel stays in the card's menu.
     texts = card_menu_texts(window, cards(window)[0])
     assert "Apply wallpaper" in texts
     assert any("favorites" in t for t in texts)
 
 
 @pytest.mark.parametrize(("width", "height"), NARROW_SIZES)
-def test_details_replaces_the_gallery_with_the_preview(
+def test_folded_sidebar_opens_over_the_gallery(
     layout_library: LibraryDatabase, open_window, width: int, height: int
 ) -> None:
     window = open_window(layout_library)
     show_at(window, width, height)
-    selected = window.selected_wallpaper
 
-    window.details_button.click()
+    window.menu_button.click()
     settle()
+    assert window.sidebar.isVisible()
+    assert not window.details.isVisible()  # never both
+    assert window.sidebar.geometry() == QRect(0, 0, 232, height)
+    sidebar = panel_scroll(window.sidebar)
+    assert_panel_is_readable(sidebar)
+    for button in (
+        *window.sidebar.collection_buttons.values(), window.sidebar.new_collection_button
+    ):
+        assert_reachable(sidebar, button)
 
-    assert window.showing_details
-    assert not window.gallery.isVisible()
-    assert window.preview_panel.isVisible()
-    assert window.back_button.isVisible()
-    assert not window.details_button.isVisible()
-    assert_inside_window(window, window.preview_panel)
+    # Esc folds it; the details come back.
+    QTest.keyClick(window.grid, Qt.Key.Key_Escape)
+    assert not window.sidebar.isVisible() and window.details.isVisible()
 
-    # The preview takes the gallery's place, right after the sidebar.
-    assert window.sidebar.geometry() == QRect(12, 12, 175, height - 24)
-    assert window.preview_panel.geometry() == QRect(12 + 175 + 12, 12, 285, height - 24)
-
-    preview = panel_scroll(window.preview_panel)
-    assert_panel_is_readable(preview)
-    assert_apply_is_pinned(window)
-    for button in (window.back_button, window.favorite_button):
-        assert_reachable(preview, button)
-    assert window.preview_name.text() == selected.filename
-
-    window.back_button.click()
+    # So does choosing a view.
+    window.menu_button.click()
+    window.sidebar.favorites_button.click()
     settle()
+    assert not window.sidebar.isVisible()
+    assert window.favorites_only and not window.details.isVisible()
 
-    assert not window.showing_details
-    assert window.gallery.isVisible() and not window.preview_panel.isVisible()
-    assert window.selected_wallpaper.id == selected.id
-    assert card_named(window, selected.filename).selected is True
+    # And clicking anywhere else, but not on the sidebar itself.
+    title = window.sidebar.findChild(QLabel, "AppTitle")
+    for widget in (
+        window.grid.viewport(), window.gallery, window.page_title,
+        window.search_input, window.status_bar,
+    ):
+        window.menu_button.click()
+        QTest.mouseClick(title, Qt.MouseButton.LeftButton)
+        assert window.sidebar.isVisible()
+        QTest.mouseClick(
+            widget,
+            Qt.MouseButton.LeftButton,
+            pos=widget.rect().bottomRight() - QPoint(2, 2),
+        )
+        assert not window.sidebar.isVisible(), widget
+
+
+def test_clicking_an_empty_view_folds_the_sidebar(
+    db: LibraryDatabase, open_window
+) -> None:
+    window = open_window(db)
+    show_unselected(window, 640, 480)
+    window.menu_button.click()
+
+    QTest.mouseClick(window.empty_title, Qt.MouseButton.LeftButton)
+
+    assert not window.sidebar.isVisible()
+
+
+def test_widening_the_window_docks_an_open_sidebar(
+    layout_library: LibraryDatabase, open_window
+) -> None:
+    window = open_window(layout_library)
+    show_at(window, 640, 480)
+    window.menu_button.click()
+
+    resize_to(window, 1150, 720)
+    assert window.sidebar.isVisible() and window.details.isVisible()
+
+    resize_to(window, 640, 480)
+    assert not window.sidebar.isVisible()
 
 
 def test_quick_apply_works_from_the_narrow_gallery(
@@ -3048,24 +3511,25 @@ def test_quick_apply_works_from_the_narrow_gallery(
     settle()
 
     button = window.quick_apply_button
-    assert button.isVisible() and not button.isEnabled()  # nothing selected
+    assert not button.isVisible()  # nothing selected
 
     name = cards(window)[0].wallpaper.filename
-    window.select_wallpaper(cards(window)[0].wallpaper)
+    window.follow_selection(cards(window)[0].wallpaper)
+    settle()
     width = button.width()
     button.click()
     settle()
 
     assert calls == [("apply", name, False), ("theme", name)]
     assert button.text() == "Done!"
-    assert window.apply_button.text() == "Applied!"
+    assert window.details.apply_button.text() == "Applied!"
     # The confirmation leaves the header's other widgets their room.
     assert abs(button.width() - width) <= 6
 
-    window.select_wallpaper(cards(window)[1].wallpaper)
+    window.follow_selection(cards(window)[1].wallpaper)
     assert button.text() == "Apply"
-    window.clear_preview()
-    assert not button.isEnabled()
+    window.clear_selection()
+    assert not button.isVisible()
 
 
 @pytest.mark.parametrize("size", [(1150, 720), (614, 312)])
@@ -3087,7 +3551,7 @@ def test_double_click_applies_the_card(
     card.double_click()
     assert calls == [("apply", name, False), ("theme", name)]
     assert window.selected_wallpaper.id == card.wallpaper.id
-    assert window.apply_button.text() == "Applied!"
+    assert window.details.apply_button.text() == "Applied!"
 
 
 def test_double_click_does_not_reload_the_preview(
@@ -3099,59 +3563,11 @@ def test_double_click_does_not_reload_the_preview(
     card = card_named(media_window, "loop.gif")
 
     card.click()
-    movie = media_window.preview.movie
+    movie = media_window.details.preview.movie
     card.double_click()
 
     assert calls == [("apply", "loop.gif", False), ("theme", "loop.gif")]
-    assert media_window.preview.movie is movie
-
-
-def test_details_needs_a_selection(layout_library: LibraryDatabase, open_window) -> None:
-    window = open_window(layout_library)
-    window.show()
-    window.resize(640, 480)
-    settle()
-
-    assert not window.details_button.isEnabled()
-    window.show_details()
-    assert not window.showing_details
-
-    window.select_wallpaper(cards(window)[0].wallpaper)
-    assert window.details_button.isEnabled()
-
-
-def test_switching_view_leaves_the_details(
-    layout_library: LibraryDatabase, open_window
-) -> None:
-    window = open_window(layout_library)
-    show_at(window, 640, 480)
-    window.details_button.click()
-    settle()
-
-    window.favorites_button.click()
-    settle()
-
-    assert not window.showing_details
-    assert window.gallery.isVisible()
-    assert not window.details_button.isEnabled()
-
-
-def test_widening_the_window_shows_both_panels_again(
-    layout_library: LibraryDatabase, open_window
-) -> None:
-    window = open_window(layout_library)
-    show_at(window, 640, 480)
-    window.details_button.click()
-    settle()
-
-    show_at(window, 1150, 720)
-
-    assert not window.narrow_layout and not window.showing_details
-    assert window.gallery.isVisible() and window.preview_panel.isVisible()
-    assert not window.back_button.isVisible()
-    assert not window.details_button.isVisible()
-    assert window.sidebar.geometry() == QRect(12, 12, 175, 720 - 24)
-    assert window.preview_panel.geometry() == QRect(1150 - 12 - 285, 12, 285, 720 - 24)
+    assert media_window.details.preview.movie is movie
 
 
 # Playback follows the preview's visibility --------------------------------
@@ -3185,81 +3601,60 @@ def narrow_media_library(
 def movie_running(window: WallpaperWindow) -> bool:
     from PySide6.QtGui import QMovie
 
-    movie = window.preview.movie
+    movie = window.details.preview.movie
     return movie is not None and movie.state() == QMovie.MovieState.Running
 
 
 def video_playing(window: WallpaperWindow) -> bool:
     from PySide6.QtMultimedia import QMediaPlayer
 
-    player = window.preview.player
+    player = window.details.preview.player
     return (
         player is not None
         and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
     )
 
 
-def test_gif_pauses_when_the_window_becomes_narrow(
-    narrow_media_library: LibraryDatabase, open_window
-) -> None:
-    window = open_window(narrow_media_library)
-    show_at(window, 1150, 720)
-    window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
-    settle()
-    assert movie_running(window)
-
-    resize_to(window, 640, 480)
-    assert not movie_running(window)
-    assert window.preview.movie is not None  # paused, not stopped
-
-    resize_to(window, 1150, 720)
-    assert movie_running(window)
-
-
-def test_gif_selected_while_hidden_waits_for_details(
-    narrow_media_library: LibraryDatabase, open_window
-) -> None:
-    window = open_window(narrow_media_library)
-    show_at(window, 640, 480)
-
-    window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
-    settle()
-    assert window.preview.movie is not None
-    assert not movie_running(window)
-
-    window.details_button.click()
-    settle()
-    assert movie_running(window)
-
-    window.back_button.click()
-    settle()
-    assert not movie_running(window)
-
-
-def test_video_selected_while_hidden_plays_only_in_details(
+def test_playback_pauses_under_the_sidebar(
     narrow_media_library: LibraryDatabase, open_window, wait_until
 ) -> None:
     window = open_window(narrow_media_library)
-    window.preview._timeout_ms = 300  # a short start time limit
     show_at(window, 640, 480)
+    window.select_wallpaper(card_named(window, "loop.gif").wallpaper)
+    assert movie_running(window)
+
+    window.toggle_sidebar()
+    assert window.details.preview.movie is not None  # paused, not stopped
+    assert not movie_running(window)
+    window.toggle_sidebar()
+    assert movie_running(window)
 
     window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
-    # Longer than the time limit: a hidden video must not time out.
-    assert not wait_until(lambda: window.preview.player is None, timeout_ms=600)
-    assert window.preview.player is not None
+    assert wait_until(lambda: window.details.preview.is_playing_video)
+    window.toggle_sidebar()
     assert not video_playing(window)
-    assert not window.preview.is_playing_video
-
-    window.details_button.click()
-    assert wait_until(lambda: window.preview.is_playing_video)
-    assert window.resolution_label.text() != "Resolution —"
-
-    window.back_button.click()
-    settle()
-    assert not video_playing(window)
-
-    window.details_button.click()
+    window.toggle_sidebar()
     assert wait_until(lambda: video_playing(window))
+
+
+@pytest.mark.parametrize("name", ["loop.gif", "clip.mp4"])
+def test_nothing_plays_while_the_details_are_closed(
+    narrow_media_library: LibraryDatabase, open_window, name: str
+) -> None:
+    window = open_window(narrow_media_library)
+    show_unselected(window, 1280, 720)
+    wallpaper = card_named(window, name).wallpaper
+    preview = window.details.preview
+
+    window.follow_selection(wallpaper)
+    assert preview.movie is None and preview.player is None
+
+    window.select_wallpaper(wallpaper)
+    assert (preview.movie or preview.player) is not None
+
+    window.close_panel()
+    assert preview.movie is None and preview.player is None
+    assert preview.current_path is None
 
 
 # --------------------------------------------------
@@ -3280,7 +3675,7 @@ def test_click_shows_the_preview_and_the_menu_its_actions(
     settle()
 
     card_named(window, "b.png").click()
-    assert window.preview_name.text() == "b.png"
+    assert window.details.name_label.text() == "b.png"
     assert card_named(window, "b.png").selected
 
     centre = card_named(window, "c.png").rect.center()
@@ -3298,9 +3693,10 @@ def test_arrows_load_the_preview_once_they_rest(
     window: WallpaperWindow, wait_until, monkeypatch
 ) -> None:
     loaded = []
-    real = window.preview.show_image
+    real = window.details.preview.show_image
     monkeypatch.setattr(
-        window.preview, "show_image", lambda path: loaded.append(path.name) or real(path)
+        window.details.preview, "show_image",
+        lambda path, *more: loaded.append(path.name) or real(path, *more),
     )
     window.show()
     settle()
@@ -3310,7 +3706,7 @@ def test_arrows_load_the_preview_once_they_rest(
         QTest.keyClick(window.grid, Qt.Key.Key_Right)
     assert card_named(window, "d.png").selected
 
-    assert wait_until(lambda: window.preview_name.text() == "d.png")
+    assert wait_until(lambda: window.details.name_label.text() == "d.png")
     assert loaded == ["a.png", "d.png"]
     assert window.selected_wallpaper.filename == "d.png"
 

@@ -40,7 +40,7 @@ DEFAULT_COLUMNS = 3
 # On a narrow window there are fewer columns than asked for.
 MIN_IMAGE_WIDTH = 120
 
-SIDE_MARGIN = 20
+SIDE_MARGIN = 24
 BOTTOM_MARGIN = 16
 COLUMN_GAP = 14
 ROW_GAP = 18
@@ -269,6 +269,18 @@ def image_height(width: int) -> int:
     return round(width * 10 / 16)
 
 
+NAVIGATION_KEYS = {
+    Qt.Key.Key_Left,
+    Qt.Key.Key_Right,
+    Qt.Key.Key_Up,
+    Qt.Key.Key_Down,
+    Qt.Key.Key_Home,
+    Qt.Key.Key_End,
+    Qt.Key.Key_PageUp,
+    Qt.Key.Key_PageDown,
+}
+
+
 class WallpaperGrid(QListView):
     selection_changed = Signal(object)  # Wallpaper (with the keyboard)
     wallpaper_clicked = Signal(object)  # Wallpaper (left button)
@@ -390,6 +402,14 @@ class WallpaperGrid(QListView):
     def select(self, wallpaper_id: int | None) -> None:
         self._selected_id = wallpaper_id
         self._restore_selection()
+
+    def show_selected(self) -> None:
+        """Scroll as little as possible to see the selected wallpaper."""
+
+        index = self._model.index_of(self._selected_id)
+
+        if index.isValid():
+            self.scrollTo(index)
 
     def _restore_selection(self) -> None:
         index = self._model.index_of(self._selected_id)
@@ -530,8 +550,13 @@ class WallpaperGrid(QListView):
         if wallpaper is not None:
             self.menu_requested.emit(wallpaper, event.globalPos())
 
-    def keyboardSearch(self, search: str) -> None:
-        """Typing letters does not jump to a name: they are shortcuts."""
+    def keyPressEvent(self, event) -> None:
+        # The others are the window's shortcuts: typing a letter does not
+        # jump to a name, and Space does not change the selection.
+        if event.key() in NAVIGATION_KEYS:
+            super().keyPressEvent(event)
+        else:
+            event.ignore()
 
     def stop(self) -> None:
         """Call before the application ends."""

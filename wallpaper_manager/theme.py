@@ -13,9 +13,10 @@ from pathlib import Path
 from string import Template
 from typing import Self
 
-from PySide6.QtCore import QByteArray, QRectF, Qt
+from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
 from PySide6.QtGui import QFontDatabase, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import QAbstractButton
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +151,9 @@ def icon_pixmap(
     return pixmap
 
 
-def button_icon(name: str, color: str, disabled: str | None = None) -> QIcon:
+def button_icon(
+    name: str, color: str, disabled: str | None = None, gap: int = ICON_GAP
+) -> QIcon:
     """An icon for the left of a button's text (see ``ICON_GAP``)."""
 
     icon = QIcon()
@@ -160,9 +163,31 @@ def button_icon(name: str, color: str, disabled: str | None = None) -> QIcon:
         (QIcon.Mode.Disabled, disabled or color),
     ):
         for scale in ICON_SCALES:
-            icon.addPixmap(icon_pixmap(name, shade, scale=scale, gap=ICON_GAP), mode)
+            icon.addPixmap(icon_pixmap(name, shade, scale=scale, gap=gap), mode)
 
     return icon
+
+
+class IconSet:
+    """The icons of buttons in one theme.
+
+    Drawing an icon takes milliseconds, and the sidebar asks for all of its
+    icons again at each navigation: each one is only drawn once.
+    """
+
+    def __init__(self, colors: Colors):
+        self._disabled = disabled_text(colors)
+        self._icons: dict[tuple[str, str, int], QIcon] = {}
+
+    def put(self, button: QAbstractButton, name: str, color: str) -> None:
+        gap = ICON_GAP if button.text() else 0
+        key = (name, color, gap)
+
+        if key not in self._icons:
+            self._icons[key] = button_icon(name, color, self._disabled, gap)
+
+        button.setIconSize(QSize(ICON_SIZE + gap, ICON_SIZE))
+        button.setIcon(self._icons[key])
 
 
 _STYLE = Template("""\
@@ -174,19 +199,30 @@ QWidget {
 }
 
 QFrame#Sidebar,
-QFrame#Preview {
+QFrame#Details {
     background-color: $surface;
-    border: 1px solid $border;
-    border-radius: 14px;
+    border: none;
 }
 
-/* Panels and cards are lighter than the window: what lies on
+/* Over the gallery, in a small window. */
+QFrame#Sidebar[overlay="true"] {
+    border-right: 1px solid $border_strong;
+}
+
+QFrame#Details[overlay="true"] {
+    border-left: 1px solid $border_strong;
+}
+
+/* Panels are lighter than the window: what lies on
    them must not paint the QWidget background above. (Not every
    QLabel: tooltips and loading thumbnails need their own.) */
 QLabel#AppTitle,
 QLabel#SectionLabel,
 QLabel#Subtitle,
+QLabel#StatusMessage,
 QLabel#PreviewName,
+QLabel#ThemeSource,
+QLabel#MetadataName,
 QLabel#Metadata,
 QCheckBox#SoundCheck,
 QStackedWidget {
@@ -196,6 +232,11 @@ QStackedWidget {
 QLabel#AppTitle {
     font-size: 15px;
     font-weight: 600;
+}
+
+QLabel#ThemeSource {
+    font-size: 12px;
+    font-weight: 500;
     color: $accent;
 }
 
@@ -209,7 +250,9 @@ QPushButton#NavigationButton {
     background: transparent;
     color: $text;
     text-align: left;
-    padding: 10px;
+    padding: 0 10px;
+    min-height: 34px;
+    max-height: 34px;
     border: none;
     border-radius: 8px;
 }
@@ -233,6 +276,16 @@ QLabel#PageTitle {
 QLabel#Subtitle {
     color: $text_secondary;
     font-size: 12px;
+}
+
+QFrame#StatusBar {
+    border: none;
+    border-top: 1px solid $border;
+}
+
+QLabel#StatusMessage {
+    font-size: 12px;
+    color: $accent;
 }
 
 QLabel#EmptyTitle {
@@ -266,9 +319,11 @@ QSlider::handle:horizontal:focus {
 
 QLineEdit {
     background-color: $surface;
-    border: 1px solid $border;
-    border-radius: 9px;
-    padding: 10px 13px;
+    border: 1px solid $surface;
+    border-radius: 8px;
+    padding: 0 12px;
+    min-height: 32px;
+    max-height: 32px;
     color: $text;
     selection-background-color: $accent;
     selection-color: $on_accent;
@@ -278,45 +333,49 @@ QLineEdit:focus {
     border: 1px solid $accent;
 }
 
-QPushButton#AddButton {
-    background-color: transparent;
-    color: $accent;
-    border: 1px solid $border;
-    border-radius: 9px;
-    padding: 9px 14px;
+/* The header's and the panel's plain buttons. */
+QPushButton#AddButton,
+QPushButton#IconButton,
+QPushButton#FavoriteButton {
+    background-color: $container;
+    color: $text;
+    border: none;
+    border-radius: 8px;
+    font-weight: 500;
 }
 
-QPushButton#AddButton:hover {
-    border: 1px solid $accent;
-    color: $text;
+QPushButton#AddButton {
+    padding: 0 14px;
+    min-height: 34px;
+    max-height: 34px;
 }
 
 QPushButton#FavoriteButton {
-    background-color: transparent;
-    color: $text;
-    border: 1px solid $border;
-    border-radius: 9px;
-    padding: 10px;
+    border-radius: 10px;
 }
 
+QPushButton#AddButton:hover,
+QPushButton#IconButton:hover,
 QPushButton#FavoriteButton:hover {
-    border: 1px solid $border_strong;
-    color: $text;
+    background-color: $container_hover;
 }
 
-QPushButton#FavoriteButton[favorite="true"] {
-    color: $accent;
+/* Which button the keyboard acts on. */
+QPushButton#NavigationButton:focus,
+QPushButton#AddButton:focus,
+QPushButton#IconButton:focus,
+QPushButton#FavoriteButton:focus,
+QLabel#Metadata:focus {
     border: 1px solid $accent;
 }
 
-QPushButton#FavoriteButton:disabled {
-    color: $text_disabled;
-    border: 1px solid $border;
+QPushButton#ApplyButton:focus,
+QPushButton#QuickApplyButton:focus {
+    border: 2px solid $text;
 }
 
 QLabel#PreviewImage {
     background-color: $background;
-    border: 1px solid $border;
     border-radius: 10px;
 }
 
@@ -326,8 +385,12 @@ QLabel#PreviewName {
     color: $text;
 }
 
-QLabel#Metadata {
+QLabel#MetadataName {
     color: $text_secondary;
+    font-size: 12px;
+}
+
+QLabel#Metadata {
     font-size: 12px;
 }
 
@@ -336,14 +399,17 @@ QPushButton#QuickApplyButton {
     background-color: $accent;
     color: $on_accent;
     border: none;
-    border-radius: 9px;
-    padding: 12px;
+    border-radius: 10px;
+    min-height: 42px;
+    max-height: 42px;
     font-weight: 600;
 }
 
-/* As tall as the other header buttons (9px + their border). */
 QPushButton#QuickApplyButton {
-    padding: 10px 14px;
+    border-radius: 8px;
+    padding: 0 14px;
+    min-height: 34px;
+    max-height: 34px;
 }
 
 QPushButton#ApplyButton:hover,
@@ -531,7 +597,7 @@ QScrollBar::sub-line:horizontal {
 }
 
 /* Side panels scroll vertically when the window is too short;
-   their frame keeps its background and border. */
+   their frame keeps its background. */
 QScrollArea#PanelScroll,
 QWidget#PanelViewport,
 QWidget#PanelContent,

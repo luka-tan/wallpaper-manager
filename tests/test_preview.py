@@ -6,15 +6,17 @@ thumbnails. Everything runs off-screen.
 """
 
 import shutil
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QEvent, QSize
-from PySide6.QtGui import QImage, QMovie
+from PySide6.QtGui import QColor, QImage, QMovie, QPixmap
 from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame
 
+from wallpaper_manager import preview as preview_module
 from wallpaper_manager import wallpaper as wallpaper_module
 from wallpaper_manager.media import (
     MESSAGE_NO_VIDEO,
@@ -88,7 +90,7 @@ def make_preview(qapp):
     yield factory
 
     for preview in created:
-        preview.stop()
+        preview.shutdown()
         preview.deleteLater()
     flush_deferred_deletes()
 
@@ -104,21 +106,22 @@ def settle(wait_until, ms: int = 300) -> None:
 
 
 # --------------------------------------------------
-# Still images: unchanged behavior
+# Still images: read in a worker thread
 # --------------------------------------------------
 
 
 @pytest.mark.parametrize("name", ["a.png", "b.jpg", "c.webp", "d.bmp"])
 def test_still_images_are_shown_scaled(
-    tmp_path: Path, make_image, make_preview, name: str
+    tmp_path: Path, make_image, make_preview, wait_until, name: str
 ) -> None:
     preview, _ = make_preview()
 
     size = preview.show_image(make_image(tmp_path / name))
 
     assert size == QSize(64, 40)
+    assert wait_until(lambda: not preview.image_label.pixmap().isNull())
     pixmap = preview.image_label.pixmap()
-    assert (pixmap.width(), pixmap.height()) == (253, 158)  # aspect kept
+    assert (pixmap.width(), pixmap.height()) == (280, 158)  # filled, cut
     assert preview.currentWidget() is preview.image_label
     assert preview.player is None and preview.movie is None
     assert players(preview) == []
@@ -131,6 +134,93 @@ def test_unreadable_image(tmp_path: Path, make_preview) -> None:
 
     assert preview.show_image(broken) is None
     assert preview.image_label.text() == "Preview unavailable"
+
+
+@pytest.fixture
+def slow_reading(monkeypatch):
+    """Reading an image waits for the event; returns it and the files read."""
+
+    allowed = threading.Event()
+    read: list[tuple[str, bool]] = []  # name, in the interface's thread?
+    real = preview_module.read_picture
+
+    def wait_then_read(path, size):
+        read.append((path.name, threading.current_thread() is threading.main_thread()))
+        assert allowed.wait(5)
+        return real(path, size)
+
+    monkeypatch.setattr(preview_module, "read_picture", wait_then_read)
+    yield allowed, read
+    allowed.set()
+
+
+def shown_colour(preview: MediaPreview) -> tuple[int, int, int] | None:
+    pixmap = preview.image_label.pixmap()
+    if pixmap.isNull():
+        return None
+    return pixmap.toImage().pixelColor(140, 79).getRgb()[:3]
+
+
+def test_the_thumbnail_is_shown_until_the_image_is_read(
+    tmp_path: Path, make_image, make_preview, wait_until, slow_reading
+) -> None:
+    """A click never waits for a large file."""
+
+    allowed, read = slow_reading
+    preview, _ = make_preview()
+    thumbnail = QPixmap(96, 60)
+    thumbnail.fill(QColor(0, 0, 255))
+    path = make_image(tmp_path / "a.png", color=(255, 0, 0))
+
+    assert preview.show_image(path, thumbnail) == QSize(64, 40)
+    assert shown_colour(preview) == (0, 0, 255)
+
+    allowed.set()
+    assert wait_until(lambda: shown_colour(preview) == (255, 0, 0))
+    assert read == [("a.png", False)]
+
+
+def test_only_the_last_of_several_images_is_shown(
+    tmp_path: Path, make_image, make_preview, wait_until, slow_reading
+) -> None:
+    allowed, read = slow_reading
+    preview, _ = make_preview()
+    for name, color in (("a", (255, 0, 0)), ("b", (0, 255, 0)), ("c", (0, 0, 255))):
+        preview.show_image(make_image(tmp_path / f"{name}.png", color=color))
+        assert wait_until(lambda: read)  # the first one is being read
+    assert shown_colour(preview) is None
+
+    allowed.set()
+    assert wait_until(lambda: shown_colour(preview) is not None)
+    settle(wait_until, 100)
+    assert shown_colour(preview) == (0, 0, 255)
+    assert [name for name, _ in read] == ["a.png", "c.png"]  # "b" was skipped
+
+
+def test_an_image_read_too_late_is_ignored(
+    tmp_path: Path, make_image, make_preview, wait_until, slow_reading
+) -> None:
+    allowed, read = slow_reading
+    preview, _ = make_preview()
+    preview.show_image(make_image(tmp_path / "a.png"))
+    assert wait_until(lambda: read)
+
+    preview.show_message("Something else")
+    allowed.set()
+    settle(wait_until, 100)
+
+    assert preview.image_label.text() == "Something else"
+
+
+def test_image_with_a_valid_header_only(tmp_path: Path, make_preview, wait_until) -> None:
+    path = tmp_path / "cut.png"
+    Image.effect_noise((200, 200), 90).save(path)
+    path.write_bytes(path.read_bytes()[:300])
+    preview, _ = make_preview()
+
+    preview.show_image(path)
+
+    assert wait_until(lambda: preview.image_label.text() == "Preview unavailable")
 
 
 # --------------------------------------------------
@@ -146,7 +236,7 @@ def test_animated_gif_plays(tmp_path: Path, make_preview, wait_until) -> None:
     assert size == QSize(100, 50)
     movie = preview.movie
     assert movie is not None and movie.state() == QMovie.MovieState.Running
-    assert movie.scaledSize() == QSize(253, 126)
+    assert movie.scaledSize() == QSize(316, 158)  # fills 280 × 158
     assert preview.currentWidget() is preview.movie_label
     frames_seen = set()
     assert wait_until(lambda: frames_seen.add(movie.currentFrameNumber()) or len(frames_seen) == 3)
@@ -169,14 +259,16 @@ def test_gif_that_plays_once_keeps_looping(
     assert movie.state() == QMovie.MovieState.Running
 
 
-def test_static_gif_is_shown_as_a_still_image(tmp_path: Path, make_preview) -> None:
+def test_static_gif_is_shown_as_a_still_image(
+    tmp_path: Path, make_preview, wait_until
+) -> None:
     preview, _ = make_preview()
 
     size = preview.show_gif(make_gif(tmp_path / "still.gif", frames=1))
 
     assert size == QSize(100, 50)
     assert preview.movie is None
-    assert not preview.image_label.pixmap().isNull()
+    assert wait_until(lambda: not preview.image_label.pixmap().isNull())
 
 
 def test_unreadable_gif(tmp_path: Path, make_preview) -> None:
@@ -226,7 +318,7 @@ def test_animated_webp_plays(tmp_path: Path, make_preview, wait_until, name: str
     movie = preview.movie
     assert movie is not None and movie.state() == QMovie.MovieState.Running
     assert movie.frameCount() == 3
-    assert movie.scaledSize() == QSize(253, 126)
+    assert movie.scaledSize() == QSize(316, 158)  # fills 280 × 158
     assert preview.currentWidget() is preview.movie_label
     frames_seen = set()
     assert wait_until(lambda: frames_seen.add(movie.currentFrameNumber()) or len(frames_seen) == 3)

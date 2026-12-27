@@ -2,80 +2,63 @@ import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QFontMetrics, QIcon
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QWidget,
+    QGridLayout,
     QHBoxLayout,
-    QVBoxLayout,
     QLabel,
-    QMenu,
-    QPushButton,
-    QScrollArea,
-    QFrame,
     QLineEdit,
+    QMenu,
     QMessageBox,
-    QFileDialog,
-    QSizePolicy,
-    QSpacerItem,
+    QPushButton,
     QSlider,
     QStackedWidget,
-    QStyle,
-    QStyleOptionButton,
+    QVBoxLayout,
+    QWidget,
 )
 
-from . import __version__, dialogs, settings, theme
+from . import details, dialogs, settings, sidebar, theme
 from .config import WALLPAPER_DIR
+from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
+from .details import DetailsPanel
 from .gallery import DEFAULT_COLUMNS, MAX_COLUMNS, MIN_COLUMNS, SIDE_MARGIN, WallpaperGrid
 from .importer import import_files
-from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
-from .matugen import generate_theme
-from .preview import MediaPreview, VideoInfo
-
+from .matugen import generate_theme, matugen_installed
+from .sidebar import Sidebar
+from .statusbar import StatusBar
 from .wallpaper import (
     DeletionError,
     InconsistentDeletionError,
-    delete_wallpaper_permanently,
-    get_wallpapers,
     apply_wallpaper,
     can_apply,
-    format_name,
+    delete_wallpaper_permanently,
+    get_wallpapers,
 )
+from .widgets import ElidedLabel, elide, restyle
 
 logger = logging.getLogger(__name__)
 
 FEEDBACK_DURATION_MS = 3000
 
-# How long the arrow keys must rest before the preview follows them: it reads
-# the whole file, which would make a held key lag behind.
+# How long the arrow keys must rest before the details follow them.
 PREVIEW_DELAY_MS = 120
 
-# Below this width, the sidebar (175), the gallery and the preview panel (285)
-# no longer fit side by side with room for a comfortable column.
-# The preview is then hidden; "Details" shows it in place of the gallery.
-WIDE_LAYOUT_MIN_WIDTH = 755
+# Narrower than this, the details panel covers the gallery instead of taking
+# room from it.
+OVERLAY_BELOW = 900
+# Narrower than this, the sidebar is folded behind a button.
+FOLD_BELOW = 700
+# A narrower gallery has the search on a second row.
+COMPACT_HEADER_BELOW = 720
 
-# The smallest size the layout is designed for (sidebar 175, a small
-# gallery and margins). Hyprland can still impose less; then Qt cuts the edges.
+# Hyprland can still impose less; then Qt cuts the edges.
 MINIMUM_WINDOW_SIZE = (520, 300)
-
-# The gallery's header. A narrow window also shows "Details" and "Apply"
-# there, so the texts and the gaps are shorter.
-ADD_TEXT = "Add wallpaper"
-ADD_TEXT_NARROW = "Add"
-HEADER_SPACING = 18
-HEADER_SPACING_NARROW = 8
 
 APPLY_UNAVAILABLE_TIP = (
     "This kind of wallpaper cannot be applied."
 )
 
-SOUND_TIP = (
-    "Play the video's sound. The video then pauses whenever a window is "
-    "active. Takes effect the next time you apply a video."
-)
 
 @contextmanager
 def wait_cursor():
@@ -88,188 +71,8 @@ def wait_cursor():
         QApplication.restoreOverrideCursor()
 
 
-def format_duration(milliseconds: int) -> str:
-    seconds = round(milliseconds / 1000)
-    hours, rest = divmod(seconds, 3600)
-    minutes, seconds = divmod(rest, 60)
-    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
-
-
 def plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
-
-
-def elide(widget: QWidget, text: str, width: int) -> str:
-    """Return ``text`` shortened with "…" to fit ``width`` in widget's font.
-
-    The widget must already be in the window, so that the stylesheet font is
-    the one being measured.
-    """
-
-    widget.ensurePolished()
-
-    return QFontMetrics(widget.font()).elidedText(
-        text, Qt.TextElideMode.ElideRight, max(1, width)
-    )
-
-
-class ElidedLabel(QLabel):
-    """A QLabel that shortens its text with "…" to fit its current width.
-
-    ``text()`` returns the full text; it is also shown as a tooltip when it
-    does not fit. Without this, a long collection name would force the whole
-    window to grow wider.
-    """
-
-    def __init__(self, text: str = ""):
-        super().__init__()
-        self.setMinimumWidth(1)
-        self._full_text = ""
-        self.setText(text)
-
-    def setText(self, text: str):
-        self._full_text = text
-        self._refresh()
-
-    def text(self) -> str:
-        return self._full_text
-
-    def displayed_text(self) -> str:
-        return super().text()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._refresh()
-
-    def _refresh(self):
-        shown = elide(self, self._full_text, self.width())
-        super().setText(shown)
-        self.setToolTip("" if shown == self._full_text else self._full_text)
-
-
-class ElidedButton(QPushButton):
-    """A QPushButton that shortens its text with "…" to fit.
-
-    Re-elides whenever its size or font changes, so the measurement always
-    uses the final stylesheet font and the real padding. ``text()`` returns
-    the full text.
-    """
-
-    def __init__(self, text: str = ""):
-        super().__init__()
-        self._full_text = ""
-        self.setText(text)
-
-    def setText(self, text: str):
-        self._full_text = text
-        self._refresh()
-
-    def text(self) -> str:
-        return self._full_text
-
-    def displayed_text(self) -> str:
-        return super().text()
-
-    def available_text_width(self) -> int:
-        """Width of the text area, excluding stylesheet padding."""
-
-        option = QStyleOptionButton()
-        self.initStyleOption(option)
-
-        width = self.style().subElementRect(
-            QStyle.SubElement.SE_PushButtonContents, option, self
-        ).width()
-
-        if not self.icon().isNull():
-            width -= self.iconSize().width() + 4  # Qt's gap before the text
-
-        return width
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._refresh()
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-
-        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
-            self._refresh()
-
-    def _refresh(self):
-        super().setText(
-            elide(self, self._full_text, self.available_text_width())
-        )
-
-
-class PanelScrollArea(QScrollArea):
-    """Vertical scrolling for a fixed-width side panel (sidebar, preview).
-
-    When the panel is tall enough, nothing changes: no scroll bar, same
-    margins. When it is too short (Hyprland can impose a window size below
-    the minimum), the content scrolls instead of being squeezed until its
-    widgets overlap or lose their text. The scroll bar then takes its width
-    from the right margin, so the content keeps its width (the media
-    preview has a fixed width and must not be clipped).
-    """
-
-    def __init__(self, content: QWidget, margins: tuple[int, int, int, int]):
-        super().__init__()
-        self.setObjectName("PanelScroll")
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.viewport().setObjectName("PanelViewport")
-
-        content.setObjectName("PanelContent")
-        # An explicit minimum width replaces the content's minimum size hint
-        # (the full text width of its buttons), so the content always takes
-        # the viewport's width and long names are elided as before, instead
-        # of making the content wider than the panel.
-        content.setMinimumWidth(1)
-        self._margins = margins
-        content.layout().setContentsMargins(*margins)
-        self.setWidget(content)
-
-        self.verticalScrollBar().rangeChanged.connect(self._update_margins)
-
-    def _update_margins(self, minimum: int, maximum: int):
-        left, top, right, bottom = self._margins
-
-        if maximum > minimum:
-            right = max(0, right - self.verticalScrollBar().sizeHint().width())
-
-        self.widget().layout().setContentsMargins(left, top, right, bottom)
-
-
-def side_panel(
-    name: str, width: int, content: QWidget, margins, footer: QWidget | None = None
-) -> QFrame:
-    """A styled fixed-width frame whose content scrolls vertically.
-
-    ``footer`` stays visible below the scrolling content.
-    """
-
-    frame = QFrame()
-    frame.setObjectName(name)
-    frame.setFixedWidth(width)
-
-    layout = QVBoxLayout(frame)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(0)
-
-    if footer is None:
-        layout.addWidget(PanelScrollArea(content, margins))
-        return frame
-
-    # The footer takes over the content's bottom margin.
-    left, top, right, bottom = margins
-    layout.addWidget(PanelScrollArea(content, (left, top, right, 0)), 1)
-    footer_layout = QVBoxLayout()
-    footer_layout.setContentsMargins(left, content.layout().spacing(), right, bottom)
-    footer_layout.addWidget(footer)
-    layout.addLayout(footer_layout)
-
-    return frame
 
 
 class WallpaperWindow(QWidget):
@@ -279,13 +82,12 @@ class WallpaperWindow(QWidget):
 
         self.db = db
         self.colors = theme.FALLBACK
-        self.icons: dict[tuple[str, str], QIcon] = {}
+        self.icons = theme.IconSet(self.colors)
         theme.load_font()
         self.selected_wallpaper: Wallpaper | None = None
         self.current_collection_id: int | None = None
         # The Favorites view: no collection, favorites only.
         self.favorites_only = False
-        self.collection_buttons: dict[int, QPushButton] = {}
         # Where "Add wallpaper" copies files (a parameter for the tests).
         self.library_dir = WALLPAPER_DIR
         # Runs while the arrow keys move the selection (PREVIEW_DELAY_MS).
@@ -294,48 +96,58 @@ class WallpaperWindow(QWidget):
         self.preview_timer.setInterval(PREVIEW_DELAY_MS)
         self.preview_timer.timeout.connect(self.preview_browsed_wallpaper)
 
-        # While running, the count label shows a temporary feedback message;
-        # on timeout the normal count is restored.
+        # Runs just after a click opened the details panel (see eventFilter()).
+        self.double_click_timer = QTimer(self)
+        self.double_click_timer.setSingleShot(True)
+        self.double_click_timer.timeout.connect(self.watch_mouse)
+
+        # While running, the bar under the gallery shows a message.
         self.feedback_timer = QTimer(self)
         self.feedback_timer.setSingleShot(True)
-        self.feedback_timer.timeout.connect(self.update_header)
+        self.feedback_timer.timeout.connect(lambda: self.status_bar.set_message(""))
 
         self.setWindowTitle("Wallpaper Manager")
-        self.resize(1150, 720)
+        self.resize(1280, 720)
         self.setMinimumSize(*MINIMUM_WINDOW_SIZE)
 
-        # Narrow window (below WIDE_LAYOUT_MIN_WIDTH): the preview is hidden,
-        # and "Details" shows it in place of the gallery.
-        self.narrow_layout = False
-        self.showing_details = False
+        # The details panel opens with a click and stays open until closed; the
+        # arrow keys only change what it shows.
+        self.panel_open = False
+        # Folded sidebar: shown over the gallery on demand.
+        self.sidebar_open = False
 
         self.build_ui()
+        self.refresh_collections()
         self.load_wallpapers()
-        self.update_layout_mode()
+        self.update_applied()
+        self.update_layout()
+        self.focus_gallery()  # the arrow keys work at once
 
     # --------------------------------------------------
     # UI
     # --------------------------------------------------
 
     def build_ui(self):
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(12, 12, 12, 12)
-        main_layout.setSpacing(12)
-
-        sidebar = self.build_sidebar()
+        # Placed by update_layout(): the panels can lie over the gallery.
         self.gallery = self.build_gallery()
-        preview = self.build_preview()
+        self.gallery.setParent(self)
 
-        main_layout.addWidget(sidebar)
-        main_layout.addWidget(self.gallery, 1)
-        main_layout.addWidget(preview)
+        self.sidebar = Sidebar(self)
+        self.sidebar.library_requested.connect(lambda: self.select_collection(None))
+        self.sidebar.favorites_requested.connect(self.select_favorites)
+        self.sidebar.collection_requested.connect(self.select_collection)
+        self.sidebar.collection_menu_requested.connect(self.show_collection_menu)
+        self.sidebar.new_collection_requested.connect(self.create_new_collection)
 
-        # Takes the gallery's room while "Details" hides it, so the panels
-        # stay on the left; zero-sized (and so without spacing) otherwise.
-        self.details_filler = QSpacerItem(
-            0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum
-        )
-        main_layout.addItem(self.details_filler)
+        self.details = DetailsPanel(self)
+        self.details.close_requested.connect(self.close_panel)
+        self.details.favorite_requested.connect(self.toggle_selected_favorite)
+        self.details.apply_requested.connect(self.apply_selected)
+        self.details.collections_requested.connect(self.edit_selected_collections)
+        self.details.preview.failed.connect(self.on_preview_failed)
+        # Remembered between launches
+        self.details.sound_check.setChecked(settings.get_bool(settings.VIDEO_SOUND))
+        self.details.sound_check.toggled.connect(self.on_sound_toggled)
 
         self.apply_colors(self.colors)
 
@@ -343,151 +155,61 @@ class WallpaperWindow(QWidget):
         """Show the interface in these colours (at any time)."""
 
         self.colors = colors
-        self.icons.clear()
+        self.icons = theme.IconSet(colors)
         self.setStyleSheet(theme.style_sheet(colors))
 
-        self.set_button_icon(self.add_button, "plus", colors.accent)
-        self.set_button_icon(self.new_collection_button, "plus", colors.text)
-        self.set_button_icon(self.back_button, "arrow-left", colors.text)
-        self.update_active_buttons()
-        self.update_favorite_button()
-
+        self.icons.put(self.add_button, "plus", colors.text)
+        self.icons.put(self.menu_button, "menu", colors.text)
+        self.icons.put(self.collection_button, "more", colors.text)
+        self.sidebar.apply_colors(colors, self.icons)
+        self.details.apply_colors(colors, self.icons)
         self.grid.set_colors(colors)
 
-    def set_button_icon(self, button: QPushButton, name: str, color: str):
-        # Drawing an icon takes milliseconds, and the sidebar asks for all of
-        # its icons again at each navigation.
-        if (name, color) not in self.icons:
-            self.icons[name, color] = theme.button_icon(
-                name, color, theme.disabled_text(self.colors)
-            )
-
-        button.setIconSize(QSize(theme.ICON_SIZE + theme.ICON_GAP, theme.ICON_SIZE))
-        button.setIcon(self.icons[name, color])
-
     # --------------------------------------------------
-    # Sidebar
+    # Views and collections
     # --------------------------------------------------
-
-    def build_sidebar(self):
-        content = QWidget()
-
-        layout = QVBoxLayout(content)
-        layout.setSpacing(10)
-
-        title = QLabel("WALLPAPER\nMANAGER")
-        title.setObjectName("AppTitle")
-
-        library_label = QLabel("LIBRARY")
-        library_label.setObjectName("SectionLabel")
-
-        self.all_button = QPushButton("All wallpapers")
-        self.all_button.setObjectName("NavigationButton")
-        self.all_button.clicked.connect(
-            lambda: self.select_collection(None)
-        )
-
-        self.favorites_button = QPushButton("Favorites")
-        self.favorites_button.setObjectName("NavigationButton")
-        self.favorites_button.clicked.connect(self.select_favorites)
-
-        collections_label = QLabel("COLLECTIONS")
-        collections_label.setObjectName("SectionLabel")
-
-        self.collection_layout = QVBoxLayout()
-        self.collection_layout.setSpacing(4)
-
-        self.new_collection_button = QPushButton("New collection")
-        self.new_collection_button.setObjectName("NavigationButton")
-        self.new_collection_button.clicked.connect(
-            self.create_new_collection
-        )
-
-        version = QLabel(f"Version {__version__}")
-        version.setObjectName("Subtitle")
-
-        layout.addWidget(title)
-        layout.addSpacing(25)
-        layout.addWidget(library_label)
-        layout.addWidget(self.all_button)
-        layout.addWidget(self.favorites_button)
-        layout.addSpacing(15)
-        layout.addWidget(collections_label)
-        layout.addLayout(self.collection_layout)
-        layout.addWidget(self.new_collection_button)
-        layout.addStretch()
-        layout.addWidget(version)
-
-        self.refresh_collections()
-
-        self.sidebar = side_panel("Sidebar", 175, content, (15, 20, 15, 15))
-        return self.sidebar
 
     def refresh_collections(self):
-        while self.collection_layout.count():
-            item = self.collection_layout.takeAt(0)
+        self.sidebar.set_collections(self.db.list_collections())
+        self.update_sidebar()
+        self.update_counts()
 
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
+    def update_sidebar(self):
+        """Highlight the view being shown."""
 
-        self.collection_buttons.clear()
+        self.sidebar.set_active(self.current_collection_id, self.favorites_only)
 
-        for collection in self.db.list_collections():
-            button = ElidedButton(collection.name)
-            button.setObjectName("NavigationButton")
-            button.setToolTip(collection.name)
-            self.collection_layout.addWidget(button)
+    def update_counts(self):
+        """Count the wallpapers of each view."""
 
-            button.clicked.connect(
-                lambda checked=False, collection_id=collection.id:
-                    self.select_collection(collection_id)
-            )
+        library = get_wallpapers(self.db)
+        self.sidebar.set_counts(
+            len(library),
+            sum(wallpaper.is_favorite for wallpaper in library),
+            self.db.collection_counts(),
+        )
 
-            button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            button.customContextMenuRequested.connect(
-                lambda position, source=button, collection_id=collection.id:
-                    self.show_collection_menu(
-                        collection_id, source.mapToGlobal(position)
-                    )
-            )
+    def update_applied(self):
+        """Name the wallpaper applied last."""
 
-            self.collection_buttons[collection.id] = button
-
-        self.update_active_buttons()
-
-    def update_active_buttons(self):
-        """Highlight the sidebar entry of the view being shown."""
-
-        in_library = self.current_collection_id is None
-        states = [
-            (self.all_button, "grid", in_library and not self.favorites_only),
-            (self.favorites_button, "star", in_library and self.favorites_only),
-            *(
-                (button, "folder", collection_id == self.current_collection_id)
-                for collection_id, button in self.collection_buttons.items()
-            ),
-        ]
-
-        for button, icon, active in states:
-            self.set_button_icon(
-                button, icon, self.colors.accent if active else self.colors.text
-            )
-            button.setProperty("active", active)
-            button.style().unpolish(button)
-            button.style().polish(button)
+        applied = settings.last_wallpaper()
+        self.sidebar.set_applied(
+            None if applied is None else applied[0].stem, themed=matugen_installed()
+        )
 
     def select_view(self, collection_id: int | None, favorites_only: bool):
         """Switch the gallery to a library, favorites or collection view."""
 
         self.current_collection_id = collection_id
         self.favorites_only = favorites_only
-        self.clear_preview()
-        self.update_active_buttons()
+        self.sidebar_open = False
+        self.clear_selection()
+        self.update_sidebar()
 
         self.search_input.clear()
         self.load_wallpapers()
         self.grid.scrollToTop()
+        self.focus_gallery()  # to browse the new view at once
 
     def select_collection(self, collection_id: int | None):
         self.select_view(collection_id, favorites_only=False)
@@ -578,7 +300,7 @@ class WallpaperWindow(QWidget):
 
         self.refresh_collections()
         self.update_header()
-        self.update_preview_collections()
+        self.update_collections()
         self.show_feedback(f"Renamed to “{renamed.name}”")
 
     def delete_collection(self, collection_id: int):
@@ -604,10 +326,10 @@ class WallpaperWindow(QWidget):
             # Show the same wallpapers in "All wallpapers", keeping the
             # search text and the selection.
             self.current_collection_id = None
-            self.update_active_buttons()
+            self.update_sidebar()
             self.reload_gallery()
 
-        self.update_preview_collections()
+        self.update_collections()
         self.show_feedback(f"Deleted collection “{collection.name}”")
 
     def handle_missing_collection(self):
@@ -620,9 +342,9 @@ class WallpaperWindow(QWidget):
         )
         self.refresh_collections()
 
-        if self.current_collection_id not in self.collection_buttons:
+        if self.current_collection_id not in self.sidebar.collection_buttons:
             self.current_collection_id = None
-            self.update_active_buttons()
+            self.update_sidebar()
             self.reload_gallery()
 
     def handle_stale_data(self):
@@ -638,13 +360,13 @@ class WallpaperWindow(QWidget):
 
         if (
             self.current_collection_id is not None
-            and self.current_collection_id not in self.collection_buttons
+            and self.current_collection_id not in self.sidebar.collection_buttons
         ):
             self.current_collection_id = None
-            self.update_active_buttons()
+            self.update_sidebar()
 
         self.reload_gallery()
-        self.update_preview_collections()
+        self.update_collections()
 
     # --------------------------------------------------
     # Gallery
@@ -654,62 +376,30 @@ class WallpaperWindow(QWidget):
         container = QWidget()
 
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 8, 0, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        # Lined up with the grid's images; the grid itself is as wide as the
-        # container, with its scroll bar in the margin.
-        top = QVBoxLayout()
-        top.setContentsMargins(SIDE_MARGIN, 0, SIDE_MARGIN, 0)
-        top.setSpacing(18)
-        layout.addLayout(top)
-
-        header = QHBoxLayout()
-
-        title_container = QVBoxLayout()
-        title_container.setSpacing(4)
+        # Only when the sidebar is folded
+        self.menu_button = self.icon_button("Show the sidebar")
+        self.menu_button.clicked.connect(self.toggle_sidebar)
 
         self.page_title = ElidedLabel("Wallpapers")
         self.page_title.setObjectName("PageTitle")
-
-        self.count_label = ElidedLabel("Your collection")
+        self.count_label = ElidedLabel()
         self.count_label.setObjectName("Subtitle")
 
-        title_container.addWidget(self.page_title)
-        title_container.addWidget(self.count_label)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(self.page_title)
+        titles.addWidget(self.count_label)
 
-        header.addLayout(title_container, 1)
+        # Only in a collection's view
+        self.collection_button = self.icon_button("Rename or delete this collection")
+        self.collection_button.clicked.connect(self.show_current_collection_menu)
 
-        self.add_button = QPushButton(ADD_TEXT)
-        self.add_button.setObjectName("AddButton")
-        self.add_button.setToolTip(
-            "Copy images, animations (GIF, WebP) or videos into the library"
-        )
-        self.add_button.clicked.connect(self.add_wallpapers)
-        header.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        # Only in a narrow window, where the preview panel is hidden.
-        self.details_button = QPushButton("Details")
-        self.details_button.setObjectName("AddButton")
-        self.details_button.setToolTip("Show the selected wallpaper's preview")
-        self.details_button.setEnabled(False)
-        self.details_button.setVisible(False)
-        self.details_button.clicked.connect(self.show_details)
-        header.addWidget(self.details_button, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self.quick_apply_button = QPushButton("Apply")
-        self.quick_apply_button.setObjectName("QuickApplyButton")
-        self.quick_apply_button.setEnabled(False)
-        self.quick_apply_button.setVisible(False)
-        self.quick_apply_button.clicked.connect(self.apply_selected)
-        header.addWidget(self.quick_apply_button, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self.header = header
-        top.addLayout(header)
-
-        # Search and thumbnail size
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search wallpapers...")
+        self.search_input.setPlaceholderText("Search")
+        self.search_input.setAccessibleName("Search wallpapers")
         self.search_input.textChanged.connect(self.filter_wallpapers)
 
         self.columns_slider = QSlider(Qt.Orientation.Horizontal)
@@ -719,11 +409,37 @@ class WallpaperWindow(QWidget):
         self.columns_slider.setToolTip("Number of columns")
         self.columns_slider.setAccessibleName("Number of columns")
 
-        search_row = QHBoxLayout()
-        search_row.setSpacing(12)
-        search_row.addWidget(self.search_input, 1)
-        search_row.addWidget(self.columns_slider)
-        top.addLayout(search_row)
+        self.add_button = QPushButton("Add")
+        self.add_button.setObjectName("AddButton")
+        self.add_button.setToolTip(
+            "Copy images, animations (GIF, WebP) or videos into the library"
+        )
+        self.add_button.clicked.connect(self.add_wallpapers)
+
+        # While a wallpaper is selected and the details panel, which has its
+        # own button, is closed
+        self.quick_apply_button = QPushButton("Apply")
+        self.quick_apply_button.setObjectName("QuickApplyButton")
+        self.quick_apply_button.setVisible(False)
+        self.quick_apply_button.clicked.connect(self.apply_selected)
+
+        self.search_row = QHBoxLayout()
+        self.search_row.setSpacing(12)
+        self.search_row.addWidget(self.search_input, 1)
+        self.search_row.addWidget(self.columns_slider)
+
+        self.header = QGridLayout()
+        self.header.setContentsMargins(SIDE_MARGIN, 18, SIDE_MARGIN, 9)
+        self.header.setHorizontalSpacing(12)
+        self.header.setVerticalSpacing(12)
+        self.header.setColumnStretch(1, 1)
+        self.header.addWidget(self.menu_button, 0, 0)
+        self.header.addLayout(titles, 0, 1)
+        self.header.addWidget(self.collection_button, 0, 2)
+        self.header.addWidget(self.quick_apply_button, 0, 4)
+        self.header.addWidget(self.add_button, 0, 5)
+        self.compact_header: bool | None = None  # see update_header_layout()
+        layout.addLayout(self.header)
 
         # The grid, or a message when it would be empty
         self.grid = WallpaperGrid()
@@ -744,7 +460,28 @@ class WallpaperWindow(QWidget):
         self.gallery_pages.addWidget(self.build_empty_page())
         layout.addWidget(self.gallery_pages, 1)
 
+        self.status_bar = StatusBar()
+        layout.addWidget(self.status_bar)
+
         return container
+
+    def icon_button(self, name: str) -> QPushButton:
+        button = QPushButton()
+        button.setObjectName("IconButton")
+        button.setFixedSize(34, 34)
+        button.setToolTip(name)
+        button.setAccessibleName(name)
+        button.setVisible(False)
+        return button
+
+    def show_current_collection_menu(self):
+        if self.current_collection_id is not None:
+            self.show_collection_menu(
+                self.current_collection_id,
+                self.collection_button.mapToGlobal(
+                    QPoint(0, self.collection_button.height() + 4)
+                ),
+            )
 
     def build_empty_page(self) -> QWidget:
         page = QWidget()
@@ -779,7 +516,7 @@ class WallpaperWindow(QWidget):
             )
         elif self.favorites_only:
             title = "No favorites yet"
-            text = "Right-click a wallpaper and choose “Add to favorites”."
+            text = "Select a wallpaper and press F to add it here."
         else:
             title = "No wallpapers yet"
             text = "Add images, GIFs or videos to start your library."
@@ -787,7 +524,19 @@ class WallpaperWindow(QWidget):
         self.empty_title.setText(title)
         self.empty_text.setText(text)
         self.empty_text.setVisible(bool(text))
+
+        browsing = self.focusWidget() in (self.grid, self)
         self.gallery_pages.setCurrentIndex(0 if self.grid.shown_count else 1)
+
+        if browsing:
+            self.focus_gallery()
+
+    def focus_gallery(self):
+        """Leave the other widgets, so that the shortcuts work."""
+
+        # An empty grid is hidden, and cannot have the focus: update_empty_state()
+        # gives it back.
+        (self.grid if self.grid.shown_count else self).setFocus()
 
     def on_columns_changed(self, columns: int):
         self.grid.set_columns(columns)
@@ -796,88 +545,6 @@ class WallpaperWindow(QWidget):
             settings.set_value(settings.GALLERY_COLUMNS, columns)
         except OSError as error:
             logger.warning("Could not save the number of columns: %s", error)
-
-    # --------------------------------------------------
-    # Preview
-    # --------------------------------------------------
-
-    def build_preview(self):
-        content = QWidget()
-
-        layout = QVBoxLayout(content)
-        layout.setSpacing(12)
-
-        # Only while the preview replaces the gallery (narrow window).
-        self.back_button = QPushButton("Back to gallery")
-        self.back_button.setObjectName("NavigationButton")
-        self.back_button.setVisible(False)
-        self.back_button.clicked.connect(self.show_gallery)
-
-        title = QLabel("PREVIEW")
-        title.setObjectName("SectionLabel")
-
-        # Still image, animation (GIF, animated WebP) or video (see preview.py).
-        self.preview = MediaPreview()
-        self.preview.video_started.connect(self.on_preview_video_started)
-        self.preview.failed.connect(self.on_preview_failed)
-        # The label used for still images and messages.
-        self.preview_image = self.preview.image_label
-
-        self.preview_name = QLabel("No selection")
-        self.preview_name.setObjectName("PreviewName")
-        self.preview_name.setWordWrap(True)
-
-        self.resolution_label = QLabel("Resolution —")
-        self.format_label = QLabel("Format —")
-        self.size_label = QLabel("File size —")
-        self.collections_label = QLabel("Collections —")
-        self.collections_label.setWordWrap(True)
-
-        for label in (
-            self.resolution_label,
-            self.format_label,
-            self.size_label,
-            self.collections_label,
-        ):
-            label.setObjectName("Metadata")
-
-        self.favorite_button = QPushButton("Add to favorites")
-        self.favorite_button.setObjectName("FavoriteButton")
-        self.favorite_button.setEnabled(False)
-        self.favorite_button.clicked.connect(self.toggle_selected_favorite)
-
-        # Only shown for videos; remembered between launches.
-        self.sound_check = QCheckBox("Sound")
-        self.sound_check.setObjectName("SoundCheck")
-        self.sound_check.setToolTip(SOUND_TIP)
-        self.sound_check.setChecked(settings.get_bool(settings.VIDEO_SOUND))
-        self.sound_check.setVisible(False)
-        self.sound_check.toggled.connect(self.on_sound_toggled)
-
-        self.apply_button = QPushButton("Apply wallpaper")
-        self.apply_button.setObjectName("ApplyButton")
-        self.apply_button.setEnabled(False)
-        self.apply_button.clicked.connect(self.apply_selected)
-
-        layout.addWidget(self.back_button)
-        layout.addWidget(title)
-        layout.addWidget(self.preview)
-        layout.addWidget(self.preview_name)
-        layout.addSpacing(5)
-        layout.addWidget(self.resolution_label)
-        layout.addWidget(self.format_label)
-        layout.addWidget(self.size_label)
-        layout.addWidget(self.collections_label)
-
-        layout.addStretch()
-        layout.addWidget(self.favorite_button)
-        layout.addWidget(self.sound_check)
-
-        # The Apply button stays in view when the panel is too short.
-        self.preview_panel = side_panel(
-            "Preview", 285, content, (15, 20, 15, 15), footer=self.apply_button
-        )
-        return self.preview_panel
 
     # --------------------------------------------------
     # Wallpaper loading
@@ -895,6 +562,7 @@ class WallpaperWindow(QWidget):
         )
         self.update_empty_state()
         self.update_header()
+        self.update_counts()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -909,7 +577,8 @@ class WallpaperWindow(QWidget):
 
     def closeEvent(self, event):
         self.preview_timer.stop()
-        self.preview.stop()
+        QApplication.instance().removeEventFilter(self)
+        self.details.preview.shutdown()
         self.grid.stop()
 
         super().closeEvent(event)
@@ -967,10 +636,10 @@ class WallpaperWindow(QWidget):
         self.selected_wallpaper = self.grid.selected_wallpaper()
 
         if self.selected_wallpaper is None:
-            self.clear_preview()
+            self.clear_selection()
         else:
             # Same wallpaper: the preview is still correct.
-            self.update_favorite_button()
+            self.details.set_favorite(self.selected_wallpaper.is_favorite)
 
     def remove_card(self, wallpaper_id: int):
         """Take one wallpaper out of the gallery.
@@ -984,10 +653,11 @@ class WallpaperWindow(QWidget):
             self.selected_wallpaper is not None
             and self.selected_wallpaper.id == wallpaper_id
         ):
-            self.clear_preview()
+            self.clear_selection()
 
         self.update_empty_state()
         self.update_header()
+        self.update_counts()
 
     def update_header(self):
         """Show the current view's title and wallpaper count."""
@@ -1004,78 +674,164 @@ class WallpaperWindow(QWidget):
             scope = "in this collection"
 
         self.page_title.setText(title)
+        self.collection_button.setVisible(self.current_collection_id is not None)
 
-        # A temporary feedback message takes precedence until it expires.
-        if not self.feedback_timer.isActive():
-            self.count_label.setText(
-                f"{plural(self.grid.count, 'wallpaper')} {scope}"
-            )
+        self.count_label.setText(f"{plural(self.grid.count, 'wallpaper')} {scope}")
 
     def show_feedback(self, message: str):
-        """Show a short message in place of the count for a few seconds."""
+        """Show a short message under the gallery for a few seconds."""
 
-        self.count_label.setText(message)
+        self.status_bar.set_message(message)
         self.feedback_timer.start(FEEDBACK_DURATION_MS)
 
     # --------------------------------------------------
-    # Resize
+    # Layout
     # --------------------------------------------------
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
 
-        if hasattr(self, "preview_panel"):  # the UI is built
-            self.update_layout_mode()
+        if hasattr(self, "details"):  # the UI is built
+            self.update_layout()
 
-    def update_layout_mode(self):
-        """Show the panels that fit the window's width.
+    def update_layout(self):
+        """Place the panels: beside the gallery, or over it when it is narrow.
 
-        Wide: sidebar, gallery and preview side by side (unchanged layout).
-        Narrow: sidebar and gallery, with "Details" and "Apply" buttons; or, after
-        "Details", sidebar and preview, with a "Back to gallery" button.
-        Hiding the preview pauses a GIF or video (MediaPreview.hideEvent);
-        showing it again resumes playback.
+        Hiding the details pauses a GIF or video (MediaPreview.hideEvent).
         """
 
-        self.narrow_layout = self.width() < WIDE_LAYOUT_MIN_WIDTH
+        width, height = self.width(), self.height()
+        overlay = width < OVERLAY_BELOW
+        folded = width < FOLD_BELOW
 
-        if not self.narrow_layout:
-            self.showing_details = False
+        if not folded:
+            self.sidebar_open = False
 
-        details = self.narrow_layout and self.showing_details
-
-        self.details_filler.changeSize(
-            0,
-            0,
-            QSizePolicy.Policy.Expanding if details else QSizePolicy.Policy.Fixed,
-            QSizePolicy.Policy.Minimum,
+        # Never both over the gallery: there is no room.
+        panel = (
+            self.panel_open
+            and self.selected_wallpaper is not None
+            and not self.sidebar_open
         )
-        self.layout().invalidate()
 
-        self.gallery.setVisible(not details)
-        self.preview_panel.setVisible(not self.narrow_layout or details)
-        self.details_button.setVisible(self.narrow_layout and not details)
-        self.quick_apply_button.setVisible(self.narrow_layout and not details)
-        self.add_button.setText(ADD_TEXT_NARROW if self.narrow_layout else ADD_TEXT)
-        self.header.setSpacing(
-            HEADER_SPACING_NARROW if self.narrow_layout else HEADER_SPACING
+        left = 0 if folded else sidebar.WIDTH
+        right = 0 if overlay or not panel else details.WIDTH
+
+        self.gallery.setGeometry(left, 0, width - left - right, height)
+        self.sidebar.setGeometry(0, 0, sidebar.WIDTH, height)
+        self.details.setGeometry(
+            max(0, width - details.WIDTH), 0, min(width, details.WIDTH), height
         )
-        self.back_button.setVisible(details)
+        restyle(self.sidebar, "overlay", folded)
+        restyle(self.details, "overlay", overlay)
 
-    def show_details(self):
-        """Narrow window: show the preview in place of the gallery."""
+        self.status_bar.set_panel(panel, details.WIDTH if panel and overlay else 0)
 
-        if self.selected_wallpaper is None:
+        # Qt would give the focus of a hidden panel to any widget, such as the
+        # search, where the shortcuts would be typed.
+        focused = self.focusWidget()
+        hidden = [
+            side
+            for side, shown in (
+                (self.details, panel),
+                (self.sidebar, not folded or self.sidebar_open),
+            )
+            if not shown
+        ]
+        if any(side.isAncestorOf(focused) for side in hidden if focused is not None):
+            self.focus_gallery()
+
+        self.details.setVisible(self.details not in hidden)
+        self.sidebar.setVisible(self.sidebar not in hidden)
+        self.sidebar.raise_()
+        self.menu_button.setVisible(folded)
+        self.quick_apply_button.setVisible(
+            self.selected_wallpaper is not None and not panel
+        )
+        self.update_header_layout(self.gallery.width() < COMPACT_HEADER_BELOW)
+        self.watch_mouse()
+
+    def update_header_layout(self, compact: bool):
+        if compact == self.compact_header:
             return
 
-        self.showing_details = True
-        self.update_layout_mode()
+        self.compact_header = compact
+        self.header.removeItem(self.search_row)
 
-    def show_gallery(self):
-        """Narrow window: back from the preview to the gallery."""
+        if compact:
+            self.search_input.setMinimumWidth(0)
+            self.search_input.setMaximumWidth(16777215)  # Qt's "no limit"
+            self.header.addLayout(self.search_row, 1, 0, 1, 6)
+        else:
+            self.search_input.setFixedWidth(220)
+            self.header.addLayout(self.search_row, 0, 3)
 
-        self.showing_details = False
-        self.update_layout_mode()
+    def close_panel(self):
+        """Close the details; the wallpaper stays selected."""
+
+        self.panel_open = False
+        self.details.clear()
+        self.update_layout()
+        self.grid.show_selected()
+        self.focus_gallery()
+
+    def toggle_sidebar(self):
+        self.sidebar_open = not self.sidebar_open
+        self.update_layout()
+
+    def fold_sidebar(self):
+        if self.sidebar_open:
+            self.toggle_sidebar()
+
+    def keyPressEvent(self, event):
+        """The shortcuts: the keys that the focused widget did not use.
+
+        A text field uses all of them but Esc, and a focused button uses Space.
+        """
+
+        modifiers = event.modifiers() & ~(
+            Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.KeypadModifier
+        )
+
+        if event.key() == Qt.Key.Key_Escape:
+            self.go_back()
+        elif event.text() == "/":  # whatever the keyboard's layout
+            self.start_search()
+        elif modifiers or event.isAutoRepeat() or not self.grid.hasFocus():
+            super().keyPressEvent(event)
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.settle_selection():
+                self.apply_selected()
+        elif event.key() == Qt.Key.Key_F:
+            if self.settle_selection():
+                self.toggle_selected_favorite()
+        else:
+            super().keyPressEvent(event)
+
+    def settle_selection(self) -> bool:
+        """Get ready to act on the selection; whether there is one in sight."""
+
+        if self.preview_timer.isActive():  # the arrow keys just moved it
+            self.preview_browsed_wallpaper()
+
+        return self.selected_wallpaper is not None and (
+            self.details.isVisible() or self.grid.selectionModel().hasSelection()
+        )
+
+    def start_search(self):
+        self.fold_sidebar()
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def go_back(self):
+        """Esc: leave or close one thing."""
+
+        if self.search_input.hasFocus():
+            self.focus_gallery()  # leaves the search without closing anything
+        elif self.sidebar_open:
+            self.fold_sidebar()
+        elif self.panel_open:
+            self.close_panel()
 
     # --------------------------------------------------
     # Search
@@ -1089,79 +845,46 @@ class WallpaperWindow(QWidget):
     # Selection
     # --------------------------------------------------
 
-    def clear_preview(self):
+    def clear_selection(self):
+        """Select nothing: the details panel closes, it has nothing to show."""
+
         self.selected_wallpaper = None
+        self.panel_open = False
         self.preview_timer.stop()
         self.grid.select(None)
-
-        self.preview.show_message("Select a wallpaper")  # stops any playback
-        self.preview_name.setText("No selection")
-        self.resolution_label.setText("Resolution —")
-        self.format_label.setText("Format —")
-        self.size_label.setText("File size —")
-        self.collections_label.setText("Collections —")
+        self.details.clear()
         self.update_apply_buttons()
-        self.sound_check.setVisible(False)
-        self.update_favorite_button()
-        self.details_button.setEnabled(False)
-
-        # Nothing is selected any more: the preview has nothing to show.
-        if self.showing_details:
-            self.show_gallery()
+        self.update_layout()
 
     def update_apply_buttons(self, applied: bool = False):
-        """Update the preview's Apply button and the narrow header's."""
+        """Update the details' Apply button and the header's."""
 
         wallpaper = self.selected_wallpaper
         applicable = wallpaper is not None and can_apply(wallpaper)
         tip = "" if wallpaper is None or applicable else APPLY_UNAVAILABLE_TIP
 
-        self.apply_button.setText("Applied!" if applied else "Apply wallpaper")
+        self.details.apply_button.setText("Applied!" if applied else "Apply wallpaper")
         # "Done!" is as wide as "Apply": the header does not move.
         self.quick_apply_button.setText("Done!" if applied else "Apply")
 
-        for button in (self.apply_button, self.quick_apply_button):
+        for button in (self.details.apply_button, self.quick_apply_button):
             button.setEnabled(applicable)
             button.setToolTip(tip)
 
-    def update_favorite_button(self):
-        """Reflect the selected wallpaper's favorite state in the preview."""
-
-        wallpaper = self.selected_wallpaper
-        favorite = wallpaper is not None and wallpaper.is_favorite
-
-        self.favorite_button.setEnabled(wallpaper is not None)
-        self.favorite_button.setText(
-            "Favorite" if favorite else "Add to favorites"
-        )
-        self.favorite_button.setToolTip(
-            "Remove from favorites" if favorite else ""
-        )
-        self.set_button_icon(
-            self.favorite_button,
-            "star-filled" if favorite else "star",
-            self.colors.accent if favorite else self.colors.text,
-        )
-        self.favorite_button.setProperty("favorite", favorite)
-        self.favorite_button.style().unpolish(self.favorite_button)
-        self.favorite_button.style().polish(self.favorite_button)
-
-    def update_preview_collections(self):
+    def update_collections(self):
         """Show which collections the selected wallpaper belongs to."""
 
-        if self.selected_wallpaper is None:
-            self.collections_label.setText("Collections —")
-            return
+        if self.selected_wallpaper is not None:
+            self.details.set_collections([
+                collection.name
+                for collection in self.db.get_wallpaper_collections(
+                    self.selected_wallpaper.id
+                )
+            ])
 
-        names = [
-            collection.name
-            for collection in self.db.get_wallpaper_collections(
-                self.selected_wallpaper.id
-            )
-        ]
-        self.collections_label.setText(
-            f"Collections  {', '.join(names) if names else '—'}"
-        )
+    def edit_selected_collections(self):
+        if self.selected_wallpaper is not None:
+            self.edit_wallpaper_collections(self.selected_wallpaper)
 
     def preview_browsed_wallpaper(self):
         """The arrow keys stopped on a wallpaper."""
@@ -1169,72 +892,86 @@ class WallpaperWindow(QWidget):
         wallpaper = self.grid.selected_wallpaper()
 
         if wallpaper is not None:
-            self.select_wallpaper(wallpaper)
+            self.follow_selection(wallpaper)
 
     def select_wallpaper(self, wallpaper: Wallpaper):
+        """A click: select the wallpaper and open its details."""
+
+        was_open = self.panel_open
+        self.panel_open = True
+        self.follow_selection(wallpaper)
+
+        if not was_open:
+            self.grid.show_selected()  # the images have moved
+            self.double_click_timer.start(QApplication.doubleClickInterval())
+            self.watch_mouse()
+
+    def watch_mouse(self):
+        """Only filter the application's events while it is useful."""
+
+        if self.sidebar_open or self.double_click_timer.isActive():
+            QApplication.instance().installEventFilter(self)
+        else:
+            QApplication.instance().removeEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        """Two things that no single widget can see.
+
+        A click anywhere outside the open sidebar folds it (and still does
+        what it does).
+
+        A double-click whose first click opened the details: the images have
+        moved, and the pointer may now be over another one or over a button of
+        the panel. It still belongs to the wallpaper that was clicked.
+        """
+
+        if (
+            event.type() == QEvent.Type.MouseButtonDblClick
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.double_click_timer.isActive()
+        ):
+            self.double_click_timer.stop()
+            self.watch_mouse()
+            self.apply_selected()
+            return True
+
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and self.sidebar_open
+            and isinstance(watched, QWidget)
+            and watched.window() is self
+            # Not "watched": what the sidebar's labels ignore reaches the window.
+            and not self.sidebar.rect().contains(
+                self.sidebar.mapFromGlobal(event.globalPosition().toPoint())
+            )
+        ):
+            self.fold_sidebar()
+
+        return False
+
+    def follow_selection(self, wallpaper: Wallpaper):
+        """Select a wallpaper; an open details panel shows it."""
+
         self.preview_timer.stop()
         self.grid.select(wallpaper.id)
 
-        path = wallpaper.path
-
         # The file may have been removed since the gallery was loaded.
         try:
-            size_mb = path.stat().st_size / (1024 * 1024)
+            file_size = wallpaper.path.stat().st_size
         except OSError:
-            self.clear_preview()
-            self.preview.show_message("File not found")
-            self.preview_name.setText(wallpaper.filename)
+            self.clear_selection()
+            self.show_feedback(f"File not found: {wallpaper.filename}")
             return
 
         self.selected_wallpaper = wallpaper
-
-        # Videos never go through QPixmap; their size arrives with the
-        # first frame (on_preview_video_started).
-        if wallpaper.type == "video":
-            self.preview.show_video(path)
-            size = None
-        elif wallpaper.type == "animated":
-            size = self.preview.show_gif(path)
-        else:
-            size = self.preview.show_image(path)
-
-        self.resolution_label.setText(
-            "Resolution —" if size is None
-            else f"Resolution  {size.width()} × {size.height()}"
-        )
-
-        self.preview_name.setText(wallpaper.filename)
-
-        self.format_label.setText(f"Format  {format_name(path)}")
-
-        self.size_label.setText(
-            f"File size  {size_mb:.2f} MB"
-        )
-
-        self.update_preview_collections()
-        self.update_favorite_button()
-        self.details_button.setEnabled(True)
-
         self.update_apply_buttons()
-        self.sound_check.setVisible(wallpaper.type == "video")
+        self.update_layout()
 
-    def is_selected_path(self, path) -> bool:
-        return (
-            self.selected_wallpaper is not None
-            and self.selected_wallpaper.path == path
-        )
-
-    def on_preview_video_started(self, path, info: VideoInfo):
-        if not self.is_selected_path(path):
-            return  # a newer selection already replaced it
-
-        self.resolution_label.setText(f"Resolution  {info.width} × {info.height}")
-        details = [format_name(path)]
-        if info.codec:
-            details.append(info.codec)
-        if info.duration_ms > 0:
-            details.append(format_duration(info.duration_ms))
-        self.format_label.setText(f"Format  {' · '.join(details)}")
+        if self.panel_open:
+            self.details.show_wallpaper(
+                wallpaper, file_size, self.grid.loader.peek(wallpaper)
+            )
+            self.update_collections()
 
     def on_preview_failed(self, path, message: str, definitive: bool):
         if not definitive:
@@ -1258,7 +995,7 @@ class WallpaperWindow(QWidget):
 
         path = self.selected_wallpaper.path
         # Only a video has sound.
-        sound = self.selected_wallpaper.type == "video" and self.sound_check.isChecked()
+        sound = self.selected_wallpaper.type == "video" and self.details.sound_check.isChecked()
 
         try:
             # awww and mpvpaper may take a few seconds.
@@ -1278,6 +1015,8 @@ class WallpaperWindow(QWidget):
         except OSError as error:
             logger.warning("Could not save the applied wallpaper: %s", error)
 
+        self.update_applied()
+
         try:
             with wait_cursor():
                 generate_theme(path)
@@ -1290,6 +1029,7 @@ class WallpaperWindow(QWidget):
             return
 
         self.update_apply_buttons(applied=True)
+        self.show_feedback(f"Applied “{path.stem}”")
 
     def on_sound_toggled(self, checked: bool):
         # The running video keeps its mode until the next Apply.
@@ -1305,9 +1045,9 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def show_card_menu(self, wallpaper: Wallpaper, position: QPoint):
-        # Right-clicking selects the card, so the preview shows what the
-        # menu acts on.
-        self.select_wallpaper(wallpaper)
+        # Right-clicking selects the wallpaper the menu acts on; it does not
+        # open the details.
+        self.follow_selection(wallpaper)
 
         menu = self.build_card_menu(wallpaper)
         menu.exec(position)
@@ -1419,8 +1159,9 @@ class WallpaperWindow(QWidget):
             and self.selected_wallpaper.id == updated.id
         ):
             self.selected_wallpaper = updated
-            self.update_favorite_button()
+            self.details.set_favorite(updated.is_favorite)
 
+        self.update_counts()
         self.show_feedback(
             "Added to favorites" if favorite else "Removed from favorites"
         )
@@ -1435,7 +1176,7 @@ class WallpaperWindow(QWidget):
             self.apply_selected()
 
     def apply_from_menu(self, wallpaper: Wallpaper):
-        self.select_wallpaper(wallpaper)
+        self.follow_selection(wallpaper)
         self.apply_selected()
 
     def after_membership_change(self, wallpaper: Wallpaper):
@@ -1452,7 +1193,8 @@ class WallpaperWindow(QWidget):
         ):
             self.remove_card(wallpaper.id)
 
-        self.update_preview_collections()
+        self.update_counts()
+        self.update_collections()
 
     def add_wallpaper_to_collection(self, wallpaper: Wallpaper, collection_id: int):
         try:
@@ -1566,8 +1308,8 @@ class WallpaperWindow(QWidget):
             return
 
         # Release the file before moving it to the Trash.
-        if self.preview.current_path == wallpaper.path:
-            self.clear_preview()
+        if self.details.preview.current_path == wallpaper.path:
+            self.clear_selection()
 
         try:
             delete_wallpaper_permanently(self.db, wallpaper.id)

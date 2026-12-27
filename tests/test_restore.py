@@ -112,7 +112,7 @@ def test_apply_remembers_the_wallpaper_and_its_sound(
     record_applies(monkeypatch)
 
     window.select_wallpaper(card_named(window, "clip.mp4").wallpaper)
-    window.sound_check.setChecked(True)
+    window.details.sound_check.setChecked(True)
     window.apply_selected()
     assert settings.last_wallpaper() == (card_named(window, "clip.mp4").wallpaper.path, True)
 
