@@ -4,20 +4,24 @@ A desktop app for Hyprland that keeps your wallpapers in one library and
 applies them in one click: still images, animations and videos. It can also
 generate a colour theme from the wallpaper with Matugen.
 
-![The gallery, with the selected wallpaper's preview](docs/screenshot.png)
+![The gallery, with the details of the selected wallpaper](docs/screenshot.png)
 
 ## Features
 
-- A gallery of your wallpapers with thumbnails, search, favorites and
-  collections.
+- A gallery of your wallpapers with search, favorites, collections and an
+  adjustable number of columns.
+- A large preview with the proportions of your screen, showing how the
+  wallpaper is cut before you apply it. GIFs and videos play in it, muted.
+- Keyboard shortcuts for browsing, previewing and applying.
 - Still images (PNG, JPEG, WebP, BMP) are shown with hyprpaper.
 - Animations (GIF, animated WebP) are shown with awww.
 - Videos (MP4, WebM, MKV, MOV) are shown with mpvpaper. They play muted by
   default. With the Sound option, a video plays with its sound and pauses
   while a window is active.
 - Wallpapers are applied to every monitor, or to the one monitor you choose.
-- A Matugen colour theme is generated from the wallpaper you apply, if
-  Matugen is installed.
+- With Matugen installed, applying a wallpaper generates your colour theme
+  from it. The app takes the same colours, and shows the palette of any
+  wallpaper before you apply it.
 - The last wallpaper can be restored when Hyprland starts.
 - Adding a file copies it into your wallpaper folder and skips duplicates.
   Deleting a wallpaper moves the file to the system Trash.
@@ -58,9 +62,21 @@ wallpaper-manager
 
 ## Usage
 
-Double-click a wallpaper to apply it, or select it and click **Apply
-wallpaper**. Right-click it for more actions: favorites, collections, delete.
-Use **Add wallpaper** to copy files into the library.
+Click a wallpaper to see its details, then **Apply wallpaper**; or double-click
+it to apply it at once. Right-click it for more actions: favorites, collections,
+delete. Use **Add** to copy files into the library.
+
+| Key | Action |
+|---|---|
+| Arrow keys | Browse |
+| Enter | Apply |
+| Space | Open or close the large preview |
+| F | Add to or remove from favorites |
+| / | Search |
+| Esc | Leave the search, or close the preview, then the details |
+
+In a narrow window, such as a half-screen tile, the sidebar is behind the menu
+button at the top left.
 
 The library lives in your wallpaper folder:
 
@@ -98,6 +114,15 @@ end)
 What the last restore did is logged in
 `~/.cache/wallpaper-manager/restore.log`.
 
+### Colour theme
+
+The app runs Matugen with your own configuration, in dark mode, when you apply a
+wallpaper: your templates and hooks work as usual. It never changes that
+configuration. The palettes shown for other wallpapers are computed without it,
+so browsing changes nothing on your desktop.
+
+Without Matugen, the app keeps its default colours.
+
 ## Configuration
 
 The configuration file is optional:
@@ -120,7 +145,7 @@ An invalid file or setting is reported in the log and ignored.
 | Path | Content |
 |---|---|
 | `~/.local/share/wallpaper-manager/library.db` | The library: wallpapers, favorites, collections |
-| `~/.local/share/wallpaper-manager/settings.json` | The Sound option and the last applied wallpaper |
+| `~/.local/share/wallpaper-manager/settings.json` | The Sound option, the number of columns, the last applied wallpaper and its colours |
 | `~/.cache/wallpaper-manager/` | Thumbnails and logs |
 
 `~/.local/share` is `$XDG_DATA_HOME` when that variable is set.
