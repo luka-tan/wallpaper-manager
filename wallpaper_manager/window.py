@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -520,16 +519,18 @@ class WallpaperWindow(QWidget):
         self.search_row.addWidget(self.search_input, 1)
         self.search_row.addWidget(self.columns_slider)
 
-        self.header = QGridLayout()
+        self.title_row = QHBoxLayout()
+        self.title_row.setSpacing(12)
+        self.title_row.addWidget(self.menu_button)
+        self.title_row.addLayout(titles, 1)
+        self.title_row.addWidget(self.collection_button)
+        self.title_row.addWidget(self.quick_apply_button)
+        self.title_row.addWidget(self.add_button)
+
+        self.header = QVBoxLayout()
         self.header.setContentsMargins(SIDE_MARGIN, 18, SIDE_MARGIN, 9)
-        self.header.setHorizontalSpacing(12)
-        self.header.setVerticalSpacing(12)
-        self.header.setColumnStretch(1, 1)
-        self.header.addWidget(self.menu_button, 0, 0)
-        self.header.addLayout(titles, 0, 1)
-        self.header.addWidget(self.collection_button, 0, 2)
-        self.header.addWidget(self.quick_apply_button, 0, 4)
-        self.header.addWidget(self.add_button, 0, 5)
+        self.header.setSpacing(12)
+        self.header.addLayout(self.title_row)
         self.compact_header: bool | None = None  # see update_header_layout()
         layout.addLayout(self.header)
 
@@ -860,14 +861,16 @@ class WallpaperWindow(QWidget):
 
         self.compact_header = compact
         self.header.removeItem(self.search_row)
+        self.title_row.removeItem(self.search_row)
 
         if compact:
             self.search_input.setMinimumWidth(0)
             self.search_input.setMaximumWidth(16777215)  # Qt's "no limit"
-            self.header.addLayout(self.search_row, 1, 0, 1, 6)
+            self.header.addLayout(self.search_row)
         else:
             self.search_input.setFixedWidth(220)
-            self.header.addLayout(self.search_row, 0, 3)
+            before = self.title_row.indexOf(self.quick_apply_button)
+            self.title_row.insertLayout(before, self.search_row)
 
     def close_panel(self):
         """Close the details; the wallpaper stays selected."""

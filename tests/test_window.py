@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from wallpaper_manager import __version__, dialogs, settings, theme
 from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
+from wallpaper_manager.gallery import SIDE_MARGIN
 from wallpaper_manager.theming import ThemeWorker
 from wallpaper_manager.viewer import Viewer
 from wallpaper_manager.wallpaper import type_badge_text
@@ -2788,6 +2789,12 @@ def assert_header_is_readable(window: WallpaperWindow) -> None:
 
     assert window.page_title.width() >= 80
     assert window.search_input.width() >= 190
+
+    # Each row starts at the same margin as the wallpapers.
+    first = window.menu_button if window.menu_button.isVisible() else window.page_title
+    assert first.mapTo(window.gallery, QPoint(0, 0)).x() == SIDE_MARGIN
+    if window.compact_header:
+        assert window.search_input.mapTo(window.gallery, QPoint(0, 0)).x() == SIDE_MARGIN
 
 
 @pytest.mark.parametrize("width", [520, 617, 699, 700, 899, 900, 951, 952, 1100, 1271, 1272])
