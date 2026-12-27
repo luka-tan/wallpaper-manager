@@ -12,7 +12,7 @@ from PySide6.QtTest import QTest
 from wallpaper_manager import theme
 from wallpaper_manager import wallpaper as wallpaper_module
 from wallpaper_manager.database import Wallpaper
-from wallpaper_manager.gallery import RING_GAP, WallpaperGrid, image_height
+from wallpaper_manager.gallery import RING_GAP, SIDE_MARGIN, WallpaperGrid, image_height
 from wallpaper_manager.theme import FALLBACK, Colors
 
 LEFT = Qt.MouseButton.LeftButton
@@ -95,8 +95,8 @@ def test_columns_at_every_width(make_grid, qapp, tmp_path, columns, count) -> No
         left = grid.viewport().x() + image.left()
         last = grid._delegate.image_rect(cell(grid, columns - 1))
         right = grid.width() - (grid.viewport().x() + last.right() + 1)
-        assert left == 24
-        assert 24 <= right < 24 + columns, width
+        assert left == SIDE_MARGIN
+        assert SIDE_MARGIN <= right < SIDE_MARGIN + columns, width
         assert grid.horizontalScrollBar().maximum() == 0
 
 
@@ -160,7 +160,7 @@ def test_click_selects_and_reports(make_grid, tmp_path) -> None:
     click(grid, 1)
 
     assert grid.selected_wallpaper().id == 2
-    assert grid.events == [("selection_changed", 2), ("wallpaper_clicked", 2)]
+    assert grid.events == [("wallpaper_clicked", 2)]
 
 
 def test_arrows_move_the_selection_without_a_click(make_grid, tmp_path) -> None:

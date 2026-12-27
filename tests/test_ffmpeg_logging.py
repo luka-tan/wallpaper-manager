@@ -89,7 +89,7 @@ def test_missing_library_changes_nothing_and_retries_later(
 def test_players_apply_the_configuration(fresh) -> None:
     from wallpaper_manager.media import VideoThumbnailer
 
-    thumbnailer = VideoThumbnailer()
+    thumbnailer = VideoThumbnailer(save=lambda image, video: video)
 
     assert current_level() == LEVELS["error"]
     thumbnailer.deleteLater()

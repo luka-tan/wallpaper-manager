@@ -2,15 +2,14 @@ import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QIcon, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
+from PySide6.QtGui import QFontMetrics, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
-    QGridLayout,
     QLabel,
     QMenu,
     QPushButton,
@@ -21,50 +20,45 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QSizePolicy,
     QSpacerItem,
+    QSlider,
+    QStackedWidget,
     QStyle,
     QStyleOptionButton,
 )
 
 from . import __version__, dialogs, settings, theme
 from .config import WALLPAPER_DIR
+from .gallery import DEFAULT_COLUMNS, MAX_COLUMNS, MIN_COLUMNS, SIDE_MARGIN, WallpaperGrid
 from .importer import import_files
 from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
 from .matugen import generate_theme
 from .preview import MediaPreview, VideoInfo
-from .media import (
-    VIDEO_LOADING_TEXT,
-    VIDEO_UNAVAILABLE_TEXT,
-    VIDEO_UNSUPPORTED_TEXT,
-    VideoThumbnailer,
-    read_failure_marker,
-)
 
 from .wallpaper import (
     DeletionError,
     InconsistentDeletionError,
     delete_wallpaper_permanently,
     get_wallpapers,
-    generate_thumbnail,
     apply_wallpaper,
-    cached_thumbnail,
     can_apply,
     format_name,
-    type_badge_text,
 )
 
 logger = logging.getLogger(__name__)
 
 FEEDBACK_DURATION_MS = 3000
 
-# Below this width the sidebar, the gallery (one 220-px card column) and the
-# preview panel no longer fit side by side:
-#   window margins 2 × 12 + spacings 2 × 12 + sidebar 175 + preview 285
-#   + gallery margins 2 × 8 + grid margins 2 × 2 + card 220 + scroll bar 7.
+# How long the arrow keys must rest before the preview follows them: it reads
+# the whole file, which would make a held key lag behind.
+PREVIEW_DELAY_MS = 120
+
+# Below this width, the sidebar (175), the gallery and the preview panel (285)
+# no longer fit side by side with room for a comfortable column.
 # The preview is then hidden; "Details" shows it in place of the gallery.
 WIDE_LAYOUT_MIN_WIDTH = 755
 
-# The smallest size the layout is designed for (sidebar 175 + one card
-# column + margins). Hyprland can still impose less; then Qt cuts the edges.
+# The smallest size the layout is designed for (sidebar 175, a small
+# gallery and margins). Hyprland can still impose less; then Qt cuts the edges.
 MINIMUM_WINDOW_SIZE = (520, 300)
 
 # The gallery's header. A narrow window also shows "Details" and "Apply"
@@ -207,185 +201,6 @@ class ElidedButton(QPushButton):
         )
 
 
-class WallpaperCard(QFrame):
-    clicked = Signal(object)  # emits the card's Wallpaper
-    double_clicked = Signal(object)  # emits the card's Wallpaper
-    menu_requested = Signal(object, QPoint)  # Wallpaper, global position
-
-    def __init__(self, wallpaper: Wallpaper):
-        super().__init__()
-
-        # A snapshot of the database record. Identity is wallpaper.id, so two
-        # files with the same name stay distinct.
-        self.wallpaper = wallpaper
-
-        self.setObjectName("WallpaperCard")
-        self.setFixedSize(220, 165)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(9, 9, 9, 9)
-        layout.setSpacing(8)
-
-        # Thumbnail
-        self.thumbnail = QLabel()
-        self.thumbnail.setFixedSize(200, 112)
-        self.thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.thumbnail.setAttribute(
-            Qt.WidgetAttribute.WA_TransparentForMouseEvents
-        )
-
-        self.load_thumbnail()
-
-        # Favorite badge: display only, in the thumbnail's top-right corner.
-        # Clicks go through to the card (approved decision P3b).
-        self.favorite_badge = QLabel(self.thumbnail)
-        self.favorite_badge.setObjectName("FavoriteBadge")
-        self.favorite_badge.setFixedSize(22, 22)
-        self.favorite_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.favorite_badge.move(200 - 22 - 6, 6)
-        self.favorite_badge.setAttribute(
-            Qt.WidgetAttribute.WA_TransparentForMouseEvents
-        )
-        self.favorite_badge.setToolTip("Favorite")
-        self.favorite_badge.setVisible(wallpaper.is_favorite)
-
-        # Type badge: top-left corner, only for animations and videos. A
-        # layout sizes it, because its final size depends on the window's
-        # style sheet, which only applies once the card is in the window.
-        badge_text = type_badge_text(wallpaper)
-        self.type_badge = QLabel(badge_text)
-        self.type_badge.setObjectName("TypeBadge")
-        self.type_badge.setAttribute(
-            Qt.WidgetAttribute.WA_TransparentForMouseEvents
-        )
-        self.type_badge.setVisible(bool(badge_text))
-        badge_layout = QHBoxLayout(self.thumbnail)
-        badge_layout.setContentsMargins(6, 6, 6, 6)
-        badge_layout.addWidget(
-            self.type_badge,
-            alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-        )
-
-        # Wallpaper name
-        self.name = QLabel(wallpaper.path.stem)
-        self.name.setObjectName("CardName")
-        self.name.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.name.setAttribute(
-            Qt.WidgetAttribute.WA_TransparentForMouseEvents
-        )
-        self.name.setToolTip(wallpaper.filename)
-
-        layout.addWidget(self.thumbnail)
-        layout.addWidget(self.name)
-
-    def load_thumbnail(self):
-        # Set by load_thumbnail() for a video whose thumbnail must be made
-        # by the window's VideoThumbnailer (asynchronously).
-        self.needs_video_thumbnail = False
-
-        if self.wallpaper.type == "video":
-            self.load_video_thumbnail()
-            return
-
-        # A missing, corrupt or unreadable image must only affect its own
-        # card. Pillow raises many exception types, so catch broadly here.
-        try:
-            thumbnail_path = generate_thumbnail(self.wallpaper.path)
-        except Exception as error:
-            logger.warning(
-                "Could not create a thumbnail for %s: %s",
-                self.wallpaper.path,
-                error,
-            )
-            self.thumbnail.setText("Preview unavailable")
-            return
-
-        self.show_thumbnail(thumbnail_path)
-
-    def load_video_thumbnail(self):
-        """Use the cache or a recorded failure; otherwise ask for one."""
-
-        path = self.wallpaper.path
-        cached = cached_thumbnail(path)
-
-        if cached is not None:
-            self.show_thumbnail(cached)
-            return
-
-        reason = read_failure_marker(path)
-
-        if reason is not None:
-            self.show_thumbnail_message(VIDEO_UNSUPPORTED_TEXT, reason)
-            return
-
-        self.show_thumbnail_message(VIDEO_LOADING_TEXT)
-        self.needs_video_thumbnail = True
-
-    def show_thumbnail_message(self, text: str, tooltip: str = ""):
-        self.thumbnail.clear()
-        self.thumbnail.setText(text)
-        self.thumbnail.setWordWrap(True)
-        self.thumbnail.setToolTip(tooltip)
-
-    def show_thumbnail(self, thumbnail_path):
-        self.needs_video_thumbnail = False
-        pixmap = QPixmap(str(thumbnail_path))
-
-        if pixmap.isNull():
-            self.show_thumbnail_message("Preview unavailable")
-            return
-
-        scaled = pixmap.scaled(
-            200,
-            112,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-
-        x = (scaled.width() - 200) // 2
-        y = (scaled.height() - 112) // 2
-
-        cropped = scaled.copy(x, y, 200, 112)
-
-        self.thumbnail.setToolTip("")
-        self.thumbnail.setPixmap(cropped)
-
-    def set_wallpaper(self, wallpaper: Wallpaper):
-        """Replace the card's record after an edit (same ID, same file)."""
-
-        assert wallpaper.id == self.wallpaper.id
-        self.wallpaper = wallpaper
-        self.favorite_badge.setVisible(wallpaper.is_favorite)
-
-    def set_badge_color(self, color: str):
-        self.favorite_badge.setPixmap(
-            theme.icon_pixmap("star-filled", color, 12, self.devicePixelRatioF())
-        )
-
-    def set_selected(self, selected: bool):
-        self.setProperty("selected", selected)
-
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.update()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.wallpaper)
-
-        super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event):
-        # Not passed on: Qt would handle it as one more press, and select the
-        # card (reloading its preview) again.
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.double_clicked.emit(self.wallpaper)
-
-    def contextMenuEvent(self, event):
-        self.menu_requested.emit(self.wallpaper, event.globalPos())
-
-
 class PanelScrollArea(QScrollArea):
     """Vertical scrolling for a fixed-width side panel (sidebar, preview).
 
@@ -467,16 +282,17 @@ class WallpaperWindow(QWidget):
         self.icons: dict[tuple[str, str], QIcon] = {}
         theme.load_font()
         self.selected_wallpaper: Wallpaper | None = None
-        self.cards: list[WallpaperCard] = []
         self.current_collection_id: int | None = None
         # The Favorites view: no collection, favorites only.
         self.favorites_only = False
         self.collection_buttons: dict[int, QPushButton] = {}
         # Where "Add wallpaper" copies files (a parameter for the tests).
         self.library_dir = WALLPAPER_DIR
-        # Created on first use, so a library without videos never loads
-        # the multimedia backend.
-        self.video_thumbnailer: VideoThumbnailer | None = None
+        # Runs while the arrow keys move the selection (PREVIEW_DELAY_MS).
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(PREVIEW_DELAY_MS)
+        self.preview_timer.timeout.connect(self.preview_browsed_wallpaper)
 
         # While running, the count label shows a temporary feedback message;
         # on timeout the normal count is restored.
@@ -536,8 +352,7 @@ class WallpaperWindow(QWidget):
         self.update_active_buttons()
         self.update_favorite_button()
 
-        for card in self.cards:
-            card.set_badge_color(colors.accent)
+        self.grid.set_colors(colors)
 
     def set_button_icon(self, button: QPushButton, name: str, color: str):
         # Drawing an icon takes milliseconds, and the sidebar asks for all of
@@ -672,6 +487,7 @@ class WallpaperWindow(QWidget):
 
         self.search_input.clear()
         self.load_wallpapers()
+        self.grid.scrollToTop()
 
     def select_collection(self, collection_id: int | None):
         self.select_view(collection_id, favorites_only=False)
@@ -838,8 +654,15 @@ class WallpaperWindow(QWidget):
         container = QWidget()
 
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(18)
+        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setSpacing(10)
+
+        # Lined up with the grid's images; the grid itself is as wide as the
+        # container, with its scroll bar in the margin.
+        top = QVBoxLayout()
+        top.setContentsMargins(SIDE_MARGIN, 0, SIDE_MARGIN, 0)
+        top.setSpacing(18)
+        layout.addLayout(top)
 
         header = QHBoxLayout()
 
@@ -882,44 +705,97 @@ class WallpaperWindow(QWidget):
         header.addWidget(self.quick_apply_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.header = header
-        layout.addLayout(header)
+        top.addLayout(header)
 
-        # Search
+        # Search and thumbnail size
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search wallpapers...")
         self.search_input.textChanged.connect(self.filter_wallpapers)
 
-        layout.addWidget(self.search_input)
+        self.columns_slider = QSlider(Qt.Orientation.Horizontal)
+        self.columns_slider.setFixedWidth(90)
+        self.columns_slider.setRange(MIN_COLUMNS, MAX_COLUMNS)
+        self.columns_slider.setPageStep(1)
+        self.columns_slider.setToolTip("Number of columns")
+        self.columns_slider.setAccessibleName("Number of columns")
 
-        # Scroll area
-        self.scroll_area = QScrollArea()
-        self.scroll_area.setWidgetResizable(True)
-        # The grid always fits the width (update_grid() picks the number of
-        # columns), so only vertical scrolling is needed.
-        self.scroll_area.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        search_row = QHBoxLayout()
+        search_row.setSpacing(12)
+        search_row.addWidget(self.search_input, 1)
+        search_row.addWidget(self.columns_slider)
+        top.addLayout(search_row)
+
+        # The grid, or a message when it would be empty
+        self.grid = WallpaperGrid()
+        self.grid.wallpaper_clicked.connect(self.select_wallpaper)
+        self.grid.wallpaper_double_clicked.connect(self.apply_from_card)
+        self.grid.selection_changed.connect(lambda _: self.preview_timer.start())
+        self.grid.menu_requested.connect(self.show_card_menu)
+
+        columns = settings.get_int(
+            settings.GALLERY_COLUMNS, DEFAULT_COLUMNS, MIN_COLUMNS, MAX_COLUMNS
         )
-        # Columns follow the viewport's own size: when the window's
-        # resizeEvent runs, the viewport has not been resized yet, and a
-        # vertical scroll bar appearing also narrows it.
-        self.grid_columns = 0
-        self.scroll_area.viewport().installEventFilter(self)
+        self.grid.set_columns(columns)
+        self.columns_slider.setValue(columns)
+        self.columns_slider.valueChanged.connect(self.on_columns_changed)
 
-        self.grid_widget = QWidget()
-
-        self.grid = QGridLayout(self.grid_widget)
-        self.grid.setContentsMargins(2, 2, 2, 2)
-        self.grid.setHorizontalSpacing(14)
-        self.grid.setVerticalSpacing(14)
-        self.grid.setAlignment(
-            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
-        )
-
-        self.scroll_area.setWidget(self.grid_widget)
-
-        layout.addWidget(self.scroll_area, 1)
+        self.gallery_pages = QStackedWidget()
+        self.gallery_pages.addWidget(self.grid)
+        self.gallery_pages.addWidget(self.build_empty_page())
+        layout.addWidget(self.gallery_pages, 1)
 
         return container
+
+    def build_empty_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(SIDE_MARGIN, 0, SIDE_MARGIN, 0)
+        layout.setSpacing(6)
+
+        self.empty_title = QLabel()
+        self.empty_title.setObjectName("EmptyTitle")
+        self.empty_text = QLabel()
+        self.empty_text.setObjectName("Subtitle")
+
+        layout.addStretch()
+        for label in (self.empty_title, self.empty_text):
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+        layout.addStretch()
+
+        return page
+
+    def update_empty_state(self):
+        """Explain an empty gallery instead of showing a blank area."""
+
+        if self.grid.count:
+            title, text = "No wallpaper matches this search.", ""
+        elif self.current_collection_id is not None:
+            title = "This collection is empty"
+            text = (
+                "Add files here, or right-click a wallpaper in the library "
+                "and choose “Add to collection”."
+            )
+        elif self.favorites_only:
+            title = "No favorites yet"
+            text = "Right-click a wallpaper and choose “Add to favorites”."
+        else:
+            title = "No wallpapers yet"
+            text = "Add images, GIFs or videos to start your library."
+
+        self.empty_title.setText(title)
+        self.empty_text.setText(text)
+        self.empty_text.setVisible(bool(text))
+        self.gallery_pages.setCurrentIndex(0 if self.grid.shown_count else 1)
+
+    def on_columns_changed(self, columns: int):
+        self.grid.set_columns(columns)
+
+        try:
+            settings.set_value(settings.GALLERY_COLUMNS, columns)
+        except OSError as error:
+            logger.warning("Could not save the number of columns: %s", error)
 
     # --------------------------------------------------
     # Preview
@@ -1008,75 +884,33 @@ class WallpaperWindow(QWidget):
     # --------------------------------------------------
 
     def load_wallpapers(self):
-        """Rebuild every card for the current view.
+        """Show the current view's wallpapers.
 
-        The search filter is re-applied to the new cards. Prefer
-        reload_gallery() after edits: it also keeps selection and scrolling.
+        The grid keeps the search, the selection and the scroll position.
+        Prefer reload_gallery() after edits: it also updates the preview.
         """
 
-        wallpapers = get_wallpapers(
-            self.db, self.current_collection_id, self.favorites_only
+        self.grid.set_wallpapers(
+            get_wallpapers(self.db, self.current_collection_id, self.favorites_only)
         )
-
-        # Dispose of the previous cards. deleteLater() lets Qt destroy each
-        # widget safely once control returns to the event loop.
-        for card in self.cards:
-            self.grid.removeWidget(card)
-            card.hide()
-            card.deleteLater()
-
-        self.cards.clear()
-
-        # Thumbnails queued for the previous view are no longer needed.
-        if self.video_thumbnailer is not None:
-            self.video_thumbnailer.clear_pending()
-
-        for wallpaper in wallpapers:
-            card = WallpaperCard(wallpaper)
-            card.clicked.connect(self.select_wallpaper)
-            card.double_clicked.connect(self.apply_from_card)
-            card.menu_requested.connect(self.show_card_menu)
-            card.set_badge_color(self.colors.accent)
-
-            self.cards.append(card)
-
-            if card.needs_video_thumbnail:
-                self.request_video_thumbnail(wallpaper.path)
-
-        self.apply_search_filter(self.search_input.text())
+        self.update_empty_state()
         self.update_header()
-        self.update_grid()
 
-    # --------------------------------------------------
-    # Video thumbnails
-    # --------------------------------------------------
+    def changeEvent(self, event):
+        super().changeEvent(event)
 
-    def request_video_thumbnail(self, path):
-        if self.video_thumbnailer is None:
-            self.video_thumbnailer = VideoThumbnailer(self)
-            self.video_thumbnailer.ready.connect(self.on_video_thumbnail_ready)
-            self.video_thumbnailer.failed.connect(self.on_video_thumbnail_failed)
-
-        self.video_thumbnailer.request(path)
-
-    def on_video_thumbnail_ready(self, video, thumbnail):
-        for card in self.cards:
-            if card.wallpaper.path == video:
-                card.show_thumbnail(thumbnail)
-
-    def on_video_thumbnail_failed(self, video, message: str, definitive: bool):
-        text = VIDEO_UNSUPPORTED_TEXT if definitive else VIDEO_UNAVAILABLE_TEXT
-
-        for card in self.cards:
-            if card.wallpaper.path == video:
-                card.needs_video_thumbnail = False
-                card.show_thumbnail_message(text, message)
+        # Back from another application, which may have edited the files.
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and hasattr(self, "grid")  # the UI is built
+        ):
+            self.grid.check_files()
 
     def closeEvent(self, event):
+        self.preview_timer.stop()
         self.preview.stop()
-
-        if self.video_thumbnailer is not None:
-            self.video_thumbnailer.cancel()
+        self.grid.stop()
 
         super().closeEvent(event)
 
@@ -1123,54 +957,28 @@ class WallpaperWindow(QWidget):
             dialogs.show_import_report(self, report)
 
     def reload_gallery(self):
-        """Rebuild the current view after an edit.
+        """Show the current view again after an edit.
 
-        Keeps the search text, the selected wallpaper (by database ID, if it
-        is still in the view) and the scroll position. The scroll position
-        survives because the cards are rebuilt synchronously, before Qt
-        recalculates the scroll range (covered by a GUI test).
+        Keeps the search text, the scroll position and the selected wallpaper
+        (by database ID, if it is still in the view).
         """
 
-        selected_id = (
-            None if self.selected_wallpaper is None
-            else self.selected_wallpaper.id
-        )
-
         self.load_wallpapers()
+        self.selected_wallpaper = self.grid.selected_wallpaper()
 
-        selected_card = next(
-            (card for card in self.cards if card.wallpaper.id == selected_id),
-            None,
-        )
-
-        if selected_card is None:
+        if self.selected_wallpaper is None:
             self.clear_preview()
         else:
-            # Same wallpaper: the preview is still correct, only the new
-            # card needs its highlight.
-            self.selected_wallpaper = selected_card.wallpaper
-            selected_card.set_selected(True)
+            # Same wallpaper: the preview is still correct.
             self.update_favorite_button()
 
     def remove_card(self, wallpaper_id: int):
-        """Take one card out of the gallery without rebuilding the others.
+        """Take one wallpaper out of the gallery.
 
-        Keeps the search filter and the scroll position; clears the preview
-        only if that card was selected.
+        Clears the preview only if that wallpaper was selected.
         """
 
-        card = next(
-            (card for card in self.cards if card.wallpaper.id == wallpaper_id),
-            None,
-        )
-
-        if card is None:
-            return
-
-        self.cards.remove(card)
-        self.grid.removeWidget(card)
-        card.hide()
-        card.deleteLater()
+        self.grid.remove_wallpaper(wallpaper_id)
 
         if (
             self.selected_wallpaper is not None
@@ -1178,7 +986,7 @@ class WallpaperWindow(QWidget):
         ):
             self.clear_preview()
 
-        self.update_grid()
+        self.update_empty_state()
         self.update_header()
 
     def update_header(self):
@@ -1200,7 +1008,7 @@ class WallpaperWindow(QWidget):
         # A temporary feedback message takes precedence until it expires.
         if not self.feedback_timer.isActive():
             self.count_label.setText(
-                f"{plural(len(self.cards), 'wallpaper')} {scope}"
+                f"{plural(self.grid.count, 'wallpaper')} {scope}"
             )
 
     def show_feedback(self, message: str):
@@ -1208,40 +1016,6 @@ class WallpaperWindow(QWidget):
 
         self.count_label.setText(message)
         self.feedback_timer.start(FEEDBACK_DURATION_MS)
-
-    def update_grid(self):
-        # Remove existing cards from the grid
-        while self.grid.count():
-            item = self.grid.takeAt(0)
-
-            if item is None:
-                break
-
-            widget = item.widget()
-
-            if widget is not None:
-                widget.hide()
-
-        # Keep only cards matching the search
-        visible_cards = [
-            card for card in self.cards
-            if card.property("matches_search") is not False
-        ]
-
-        columns = self.columns_for_viewport()
-        self.grid_columns = columns
-
-        for index, card in enumerate(visible_cards):
-            row = index // columns
-            column = index % columns
-
-            self.grid.addWidget(card, row, column)
-            card.show()
-
-    def columns_for_viewport(self) -> int:
-        """How many 220-px cards (14-px spacing) fit in the grid's viewport."""
-
-        return max(1, (self.scroll_area.viewport().width() + 14) // 234)
 
     # --------------------------------------------------
     # Resize
@@ -1303,31 +1077,13 @@ class WallpaperWindow(QWidget):
         self.showing_details = False
         self.update_layout_mode()
 
-    def eventFilter(self, watched, event):
-        if (
-            event.type() == QEvent.Type.Resize
-            and watched is self.scroll_area.viewport()
-            and self.columns_for_viewport() != self.grid_columns
-        ):
-            self.update_grid()
-
-        return super().eventFilter(watched, event)
-
     # --------------------------------------------------
     # Search
     # --------------------------------------------------
 
-    def filter_wallpapers(self, text):
-        self.apply_search_filter(text)
-        self.update_grid()
-
-    def apply_search_filter(self, text: str):
-        query = text.lower().strip()
-
-        for card in self.cards:
-            matches = query in card.wallpaper.filename.lower()
-
-            card.setProperty("matches_search", matches)
+    def filter_wallpapers(self, text: str):
+        self.grid.set_query(text)
+        self.update_empty_state()
 
     # --------------------------------------------------
     # Selection
@@ -1335,9 +1091,8 @@ class WallpaperWindow(QWidget):
 
     def clear_preview(self):
         self.selected_wallpaper = None
-
-        for card in self.cards:
-            card.set_selected(False)
+        self.preview_timer.stop()
+        self.grid.select(None)
 
         self.preview.show_message("Select a wallpaper")  # stops any playback
         self.preview_name.setText("No selection")
@@ -1408,9 +1163,17 @@ class WallpaperWindow(QWidget):
             f"Collections  {', '.join(names) if names else '—'}"
         )
 
+    def preview_browsed_wallpaper(self):
+        """The arrow keys stopped on a wallpaper."""
+
+        wallpaper = self.grid.selected_wallpaper()
+
+        if wallpaper is not None:
+            self.select_wallpaper(wallpaper)
+
     def select_wallpaper(self, wallpaper: Wallpaper):
-        for card in self.cards:
-            card.set_selected(card.wallpaper.id == wallpaper.id)
+        self.preview_timer.stop()
+        self.grid.select(wallpaper.id)
 
         path = wallpaper.path
 
@@ -1477,12 +1240,8 @@ class WallpaperWindow(QWidget):
         if not definitive:
             return
 
-        # Keep the card consistent with the preview (unless it already has
-        # a real thumbnail).
-        for card in self.cards:
-            if card.wallpaper.path == path and card.thumbnail.pixmap().isNull():
-                card.needs_video_thumbnail = False
-                card.show_thumbnail_message(VIDEO_UNSUPPORTED_TEXT, message)
+        # Keep the gallery consistent with the preview.
+        self.grid.show_failure(path, message)
 
     # --------------------------------------------------
     # Apply
@@ -1653,11 +1412,7 @@ class WallpaperWindow(QWidget):
             # Leaving the Favorites view: remove just this card.
             self.remove_card(updated.id)
         else:
-            card = next(
-                (c for c in self.cards if c.wallpaper.id == updated.id), None
-            )
-            if card is not None:
-                card.set_wallpaper(updated)
+            self.grid.update_wallpaper(updated)
 
         if (
             self.selected_wallpaper is not None

@@ -47,8 +47,6 @@ MPVPAPER_LOG_PATH = Path.home() / ".cache" / "wallpaper-manager" / "mpvpaper.log
 # What "--restore" did at the last login (nobody sees its output otherwise).
 RESTORE_LOG_PATH = Path.home() / ".cache" / "wallpaper-manager" / "restore.log"
 
-THUMBNAIL_SIZE = (320, 200)
-
 # The gallery's thumbnails, in pixels: sharp with two columns on a scaled screen.
 GALLERY_THUMBNAIL_SIZE = (960, 600)
 

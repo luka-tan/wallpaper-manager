@@ -34,7 +34,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal, qVersion
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal, qVersion
 from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import (
     QMediaMetaData,
@@ -43,9 +43,8 @@ from PySide6.QtMultimedia import (
     QVideoSink,
 )
 
-from .config import THUMBNAIL_SIZE
 from .ffmpeg_logging import configure_ffmpeg_logging
-from .wallpaper import failure_marker_path, thumbnail_path_for
+from .wallpaper import failure_marker_path
 
 logger = logging.getLogger(__name__)
 
@@ -108,31 +107,6 @@ def thumbnail_position_ms(duration_ms: int) -> int:
     """Where to take the thumbnail: 10 % of the duration, at most 5 s."""
 
     return max(0, min(duration_ms // 10, THUMBNAIL_POSITION_CAP_MS))
-
-
-def fit_thumbnail(image: QImage) -> QImage:
-    """Shrink to fit THUMBNAIL_SIZE, keeping proportions; never enlarge
-    (same rule as Pillow's Image.thumbnail for static images)."""
-
-    width, height = THUMBNAIL_SIZE
-
-    if image.width() <= width and image.height() <= height:
-        return image
-
-    return image.scaled(
-        width,
-        height,
-        Qt.AspectRatioMode.KeepAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
-
-
-def save_thumbnail(image: QImage, video: Path) -> Path:
-    """Cache a video's thumbnail; raises OSError if it cannot be written."""
-
-    thumbnail = thumbnail_path_for(video)
-    write_jpeg(fit_thumbnail(image), thumbnail)
-    return thumbnail
 
 
 def write_jpeg(image: QImage, target: Path) -> None:
@@ -226,16 +200,19 @@ def write_failure_marker(path: Path, reason: str) -> None:
 
 
 class VideoThumbnailer(QObject):
-    """Makes video thumbnails one at a time, without blocking the GUI."""
+    """Makes video thumbnails one at a time, without blocking the GUI.
+
+    ``save`` writes a frame of a video to the cache and returns the file.
+    """
 
     ready = Signal(Path, Path)  # video, thumbnail
     failed = Signal(Path, str, bool)  # video, message, definitive
 
     def __init__(
         self,
+        save: Callable[[QImage, Path], Path],
         parent: QObject | None = None,
         timeout_ms: int | None = None,
-        save: Callable[[QImage, Path], Path] = save_thumbnail,
     ):
         super().__init__(parent)
 

@@ -90,8 +90,6 @@ def mix(first: str, second: str, amount: float) -> str:
 def _shades(colors: Colors) -> dict[str, str]:
     """The roles, plus the shades the style sheet derives from them."""
 
-    red, green, blue = (int(colors.background[i : i + 2], 16) for i in (1, 3, 5))
-
     return {
         **asdict(colors),
         "border": colors.container,
@@ -100,7 +98,6 @@ def _shades(colors: Colors) -> dict[str, str]:
         "card_active": mix(colors.surface, colors.container, 0.5),
         "accent_hover": mix(colors.accent, colors.text, 0.3),
         "text_disabled": mix(colors.surface, colors.text_secondary, 0.55),
-        "badge": f"rgba({red}, {green}, {blue}, 210)",
         "danger": DANGER,
         "danger_container": mix(colors.surface, DANGER, 0.2),
         "danger_hover": mix(colors.surface, DANGER, 0.3),
@@ -110,10 +107,6 @@ def _shades(colors: Colors) -> dict[str, str]:
 
 def disabled_text(colors: Colors) -> str:
     return _shades(colors)["text_disabled"]
-
-
-def selected_card(colors: Colors) -> str:
-    return _shades(colors)["card_active"]
 
 
 def style_sheet(colors: Colors = FALLBACK) -> str:
@@ -193,7 +186,6 @@ QFrame#Preview {
 QLabel#AppTitle,
 QLabel#SectionLabel,
 QLabel#Subtitle,
-QLabel#CardName,
 QLabel#PreviewName,
 QLabel#Metadata,
 QCheckBox#SoundCheck,
@@ -243,6 +235,35 @@ QLabel#Subtitle {
     font-size: 12px;
 }
 
+QLabel#EmptyTitle {
+    font-size: 15px;
+    font-weight: 600;
+}
+
+QSlider::groove:horizontal {
+    height: 4px;
+    border-radius: 2px;
+    background: $container;
+}
+
+QSlider::sub-page:horizontal {
+    border-radius: 2px;
+    background: $accent;
+}
+
+QSlider::handle:horizontal {
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+    background: $accent;
+}
+
+QSlider::handle:horizontal:hover,
+QSlider::handle:horizontal:focus {
+    background: $accent_hover;
+}
+
 QLineEdit {
     background-color: $surface;
     border: 1px solid $border;
@@ -255,37 +276,6 @@ QLineEdit {
 
 QLineEdit:focus {
     border: 1px solid $accent;
-}
-
-QFrame#WallpaperCard {
-    background-color: $surface;
-    border: 1px solid $border;
-    border-radius: 11px;
-}
-
-QFrame#WallpaperCard:hover {
-    background-color: $card_active;
-    border: 1px solid $border_strong;
-}
-
-QFrame#WallpaperCard[selected="true"] {
-    background-color: $card_active;
-    border: 2px solid $accent;
-}
-
-QLabel#FavoriteBadge {
-    background-color: $badge;
-    color: $accent;
-    border-radius: 11px;
-}
-
-QLabel#TypeBadge {
-    background-color: $badge;
-    color: $text;
-    border-radius: 6px;
-    padding: 2px 6px;
-    font-size: 11px;
-    font-weight: 600;
 }
 
 QPushButton#AddButton {
@@ -322,11 +312,6 @@ QPushButton#FavoriteButton[favorite="true"] {
 QPushButton#FavoriteButton:disabled {
     color: $text_disabled;
     border: 1px solid $border;
-}
-
-QLabel#CardName {
-    color: $text;
-    font-size: 12px;
 }
 
 QLabel#PreviewImage {

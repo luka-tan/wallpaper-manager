@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
-import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QPoint, QRect, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QPoint, QRect, QSize, Qt
+from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -17,9 +17,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from wallpaper_manager import __version__, dialogs, theme
+from wallpaper_manager import __version__, dialogs, settings, theme
 from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
-from wallpaper_manager.window import PanelScrollArea, WallpaperCard, WallpaperWindow
+from wallpaper_manager.wallpaper import type_badge_text
+from wallpaper_manager.window import PanelScrollArea, WallpaperWindow
 
 
 @dataclass
@@ -123,20 +124,61 @@ def flush_deferred_deletes() -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+@dataclass(frozen=True)
+class Card:
+    """What the gallery shows for one wallpaper."""
+
+    window: WallpaperWindow
+    id: int
+
+    @property
+    def wallpaper(self) -> Wallpaper:
+        return next(w for w in self.window.grid._wallpapers if w.id == self.id)
+
+    @property
+    def index(self):
+        return self.window.grid.model().index_of(self.id)
+
+    @property
+    def selected(self) -> bool:
+        return self.window.grid.selectionModel().isSelected(self.index)
+
+    @property
+    def has_picture(self) -> bool:
+        """Also asks for the picture, as painting the cell does."""
+
+        loader = self.window.grid.loader
+        return loader.get(self.wallpaper, QSize(160, 100), 10) is not None
+
+    @property
+    def failure(self):
+        return self.window.grid.loader.failure(self.wallpaper)
+
+    @property
+    def rect(self) -> QRect:
+        return self.window.grid.visualRect(self.index)
+
+    def click(self, button=Qt.MouseButton.LeftButton) -> None:
+        QTest.mouseClick(self.window.grid.viewport(), button, pos=self.rect.center())
+
+    def double_click(self, button=Qt.MouseButton.LeftButton) -> None:
+        QTest.mouseDClick(self.window.grid.viewport(), button, pos=self.rect.center())
+
+
+def cards(window: WallpaperWindow) -> list[Card]:
+    return [Card(window, wallpaper.id) for wallpaper in window.grid._wallpapers]
+
+
 def card_names(window: WallpaperWindow) -> list[str]:
-    return [card.wallpaper.filename for card in window.cards]
+    return [card.wallpaper.filename for card in cards(window)]
 
 
 def visible_names(window: WallpaperWindow) -> list[str]:
-    return [
-        card.wallpaper.filename
-        for card in window.cards
-        if card.property("matches_search")
-    ]
+    return [wallpaper.filename for wallpaper in window.grid.shown_wallpapers()]
 
 
-def card_named(window: WallpaperWindow, filename: str) -> WallpaperCard:
-    return next(c for c in window.cards if c.wallpaper.filename == filename)
+def card_named(window: WallpaperWindow, filename: str) -> Card:
+    return next(c for c in cards(window) if c.wallpaper.filename == filename)
 
 
 def is_active(button) -> bool:
@@ -186,45 +228,13 @@ def test_sidebar_button_selects_collection(window: WallpaperWindow, populated) -
 
 
 # --------------------------------------------------
-# Card disposal
-# --------------------------------------------------
-
-
-def test_old_cards_are_deleted_on_reload(window: WallpaperWindow, populated) -> None:
-    _, space, _ = populated
-    old_cards = list(window.cards)
-
-    window.select_collection(space.id)
-    flush_deferred_deletes()
-
-    assert all(not shiboken6.isValid(card) for card in old_cards)
-    assert all(shiboken6.isValid(card) for card in window.cards)
-
-
-def test_repeated_switching_does_not_accumulate_cards(
-    window: WallpaperWindow,
-    populated,
-) -> None:
-    _, space, nature = populated
-
-    for _ in range(5):
-        window.select_collection(space.id)
-        window.select_collection(nature.id)
-        window.select_collection(None)
-        window.reload_gallery()
-    flush_deferred_deletes()
-
-    alive = window.grid_widget.findChildren(WallpaperCard)
-    assert len(alive) == len(window.cards) == 4
-
-
-# --------------------------------------------------
 # Thumbnail errors and missing files
 # --------------------------------------------------
 
 
 def test_corrupt_image_does_not_prevent_window_from_opening(
     qapp: QApplication,
+    wait_until,
     populated,
     tmp_path: Path,
 ) -> None:
@@ -235,8 +245,11 @@ def test_corrupt_image_does_not_prevent_window_from_opening(
 
     window = WallpaperWindow(db)
 
-    assert card_named(window, "corrupt.png").thumbnail.text() == "Preview unavailable"
-    assert not card_named(window, "a.png").thumbnail.pixmap().isNull()
+    corrupt_card, good_card = (card_named(window, n) for n in ("corrupt.png", "a.png"))
+    assert wait_until(lambda: good_card.has_picture)
+    assert wait_until(lambda: corrupt_card.has_picture or corrupt_card.failure)
+    assert corrupt_card.failure.text == "Preview unavailable"
+    window.close()
     window.deleteLater()
 
 
@@ -255,7 +268,7 @@ def test_missing_file_is_not_shown(
 
 
 def test_selecting_file_deleted_after_loading(window: WallpaperWindow) -> None:
-    card = window.cards[0]
+    card = cards(window)[0]
     card.wallpaper.path.unlink()
 
     window.select_wallpaper(card.wallpaper)
@@ -266,7 +279,7 @@ def test_selecting_file_deleted_after_loading(window: WallpaperWindow) -> None:
 
 
 def test_selecting_wallpaper_shows_metadata(window: WallpaperWindow) -> None:
-    card = window.cards[0]
+    card = cards(window)[0]
 
     window.select_wallpaper(card.wallpaper)
 
@@ -285,7 +298,7 @@ def test_selecting_wallpaper_shows_metadata(window: WallpaperWindow) -> None:
 def test_cards_hold_database_records(window: WallpaperWindow, populated) -> None:
     db, _, _ = populated
 
-    for card in window.cards:
+    for card in cards(window):
         assert isinstance(card.wallpaper, Wallpaper)
         assert db.get_wallpaper(card.wallpaper.id) == card.wallpaper
 
@@ -302,7 +315,7 @@ def test_identical_filenames_are_selected_independently(
 
     window.select_wallpaper(second)
 
-    selected = [c.wallpaper.id for c in window.cards if c.property("selected")]
+    selected = [c.wallpaper.id for c in cards(window) if c.selected]
     assert selected == [second.id]
     assert window.selected_wallpaper.id == second.id != first.id
     window.deleteLater()
@@ -453,7 +466,7 @@ def test_reload_preserves_selection_by_id(window: WallpaperWindow) -> None:
     window.reload_gallery()
 
     assert window.selected_wallpaper.id == selected_id
-    assert card_named(window, "b.png").property("selected") is True
+    assert card_named(window, "b.png").selected is True
     assert window.preview_name.text() == "b.png"
 
 
@@ -487,7 +500,7 @@ def test_reload_preserves_scroll_position(
     window.show()
     qapp.processEvents()
 
-    scroll_bar = window.scroll_area.verticalScrollBar()
+    scroll_bar = window.grid.verticalScrollBar()
     assert scroll_bar.maximum() > 0
     scroll_bar.setValue(scroll_bar.maximum() // 2)
     position = scroll_bar.value()
@@ -610,7 +623,7 @@ def test_delete_current_collection_keeps_wallpapers(
     db, space, _ = populated
     window.select_collection(space.id)
     window.select_wallpaper(card_named(window, "a.png").wallpaper)
-    files = [card.wallpaper.path for card in window.cards]
+    files = [card.wallpaper.path for card in cards(window)]
 
     trigger(window.build_collection_menu(space.id), "Delete collection…")
 
@@ -836,7 +849,7 @@ def test_right_click_selects_the_card(window: WallpaperWindow, monkeypatch) -> N
     monkeypatch.setattr(window, "build_card_menu", lambda wallpaper: StubMenu())
     b = card_named(window, "b.png")
 
-    b.menu_requested.emit(b.wallpaper, QPoint(10, 20))
+    window.grid.menu_requested.emit(b.wallpaper, QPoint(10, 20))
 
     assert window.selected_wallpaper.id == b.wallpaper.id
     assert shown == [QPoint(10, 20)]
@@ -857,7 +870,7 @@ def test_add_to_collection_from_submenu(window: WallpaperWindow, populated) -> N
     assert {c.id for c in db.get_wallpaper_collections(a.id)} == {space.id, nature.id}
     assert window.collections_label.text() == "Collections  Nature, Space"
     assert window.count_label.text() == "Added to “Nature”"
-    assert len(window.cards) == 4
+    assert len(cards(window)) == 4
 
 
 def test_add_to_new_collection(window: WallpaperWindow, populated, prompts) -> None:
@@ -974,19 +987,6 @@ def test_remove_from_collection_keeps_file_and_other_memberships(
     assert window.count_label.text() == "Removed from “Space”"
 
 
-def test_remove_does_not_rebuild_other_cards(window: WallpaperWindow, populated) -> None:
-    _, space, _ = populated
-    window.select_collection(space.id)
-    b_card = card_named(window, "b.png")
-
-    trigger(window.build_card_menu(card_named(window, "a.png").wallpaper),
-            "Remove from “Space”")
-    flush_deferred_deletes()
-
-    assert window.cards == [b_card]
-    assert shiboken6.isValid(b_card)
-
-
 def test_remove_preserves_search_and_selection(window: WallpaperWindow, populated) -> None:
     db, space, _ = populated
     window.select_collection(space.id)
@@ -1030,11 +1030,11 @@ def test_remove_preserves_scroll_position(
     window.show()
     window.select_collection(space.id)
     qapp.processEvents()
-    scroll_bar = window.scroll_area.verticalScrollBar()
+    scroll_bar = window.grid.verticalScrollBar()
     scroll_bar.setValue(scroll_bar.maximum() // 2)
     position = scroll_bar.value()
 
-    trigger(window.build_card_menu(window.cards[-1].wallpaper), "Remove from “Space”")
+    trigger(window.build_card_menu(cards(window)[-1].wallpaper), "Remove from “Space”")
     qapp.processEvents()
 
     assert scroll_bar.value() == position
@@ -1264,8 +1264,8 @@ def favorite(db: LibraryDatabase, window: WallpaperWindow, filename: str) -> Wal
     return db.set_favorite(card_named(window, filename).wallpaper.id, True)
 
 
-def badge_shown(card: WallpaperCard) -> bool:
-    return not card.favorite_badge.isHidden()
+def badge_shown(card: Card) -> bool:
+    return card.index.data(Qt.ItemDataRole.UserRole).is_favorite
 
 
 def test_favorites_entry_fits_and_is_in_library_section(window: WallpaperWindow, qapp) -> None:
@@ -1349,7 +1349,7 @@ def test_add_to_favorites_from_menu(window: WallpaperWindow, populated) -> None:
     assert a_card.wallpaper.is_favorite  # the card's record was refreshed
     assert window.favorite_button.text() == "Favorite"
     assert window.count_label.text() == "Added to favorites"
-    assert len(window.cards) == 4
+    assert len(cards(window)) == 4
 
 
 def test_menu_offers_removal_for_favorites(window: WallpaperWindow, populated) -> None:
@@ -1411,7 +1411,6 @@ def test_unfavorite_in_favorites_view_removes_only_that_card(
     flush_deferred_deletes()
 
     assert card_names(window) == ["b.png", "c.png"]
-    assert shiboken6.isValid(b_card)            # not rebuilt
     assert window.search_input.text() == ".png"
     assert window.selected_wallpaper.id == b_card.wallpaper.id
     assert window.count_label.text() == "Removed from favorites"
@@ -1424,7 +1423,7 @@ def test_unfavorite_selected_in_favorites_view_clears_preview(
     db, _, _ = populated
     favorite(db, window, "a.png")
     window.select_favorites()
-    window.select_wallpaper(window.cards[0].wallpaper)
+    window.select_wallpaper(cards(window)[0].wallpaper)
 
     window.favorite_button.click()
 
@@ -1447,11 +1446,11 @@ def test_favorites_view_preserves_scroll_on_unfavorite(
     window.show()
     window.select_favorites()
     qapp.processEvents()
-    scroll_bar = window.scroll_area.verticalScrollBar()
+    scroll_bar = window.grid.verticalScrollBar()
     scroll_bar.setValue(scroll_bar.maximum() // 2)
     position = scroll_bar.value()
 
-    trigger(window.build_card_menu(window.cards[-1].wallpaper), "Remove from favorites")
+    trigger(window.build_card_menu(cards(window)[-1].wallpaper), "Remove from favorites")
     qapp.processEvents()
 
     assert scroll_bar.value() == position
@@ -1718,10 +1717,10 @@ def test_gif_preview_is_animated(media_window: WallpaperWindow) -> None:
     assert media_window.format_label.text() == "Format  GIF"
 
 
-def test_gif_card_has_a_thumbnail(media_window: WallpaperWindow) -> None:
+def test_gif_card_has_a_thumbnail(media_window: WallpaperWindow, wait_until) -> None:
     card = card_named(media_window, "loop.gif")
 
-    assert not card.thumbnail.pixmap().isNull()
+    assert wait_until(lambda: card.has_picture)
 
 
 def test_video_preview_plays_and_shows_details(
@@ -1746,30 +1745,32 @@ def test_video_is_never_decoded_as_an_image(
     qapp: QApplication,
     db: LibraryDatabase,
     tmp_path: Path,
+    wait_until,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import shutil
 
-    import wallpaper_manager.window as window_module
+    from wallpaper_manager import preview, thumbnails
 
     clip = tmp_path / "clip.webm"
     shutil.copy(MEDIA_FIXTURES / "vp9.webm", clip)
     video, _ = db.add_wallpaper(clip, "video")
 
-    thumbnails = []
-    monkeypatch.setattr(window_module, "generate_thumbnail", thumbnails.append)
+    images = []
+    monkeypatch.setattr(thumbnails, "make_image_thumbnail", images.append)
     pixmaps = []
-    real_pixmap = window_module.QPixmap
+    real_pixmap = preview.QPixmap
     monkeypatch.setattr(
-        window_module,
+        preview,
         "QPixmap",
         lambda *args: pixmaps.append(args) or real_pixmap(*args),
     )
 
     window = WallpaperWindow(db)
     window.select_wallpaper(video)
+    assert wait_until(lambda: card_named(window, "clip.webm").has_picture)
 
-    assert thumbnails == []
+    assert images == []
     assert all(str(clip) not in map(str, args) for args in pixmaps)
     window.close()
     window.deleteLater()
@@ -1846,93 +1847,81 @@ def open_window(qapp: QApplication):
     flush_deferred_deletes()
 
 
-def has_picture(card: WallpaperCard) -> bool:
-    return not card.thumbnail.pixmap().isNull()
+VIDEOS = ("h264.mp4", "vp9.webm", "av1.mkv")
 
 
-def test_gallery_opens_without_waiting_for_videos(
+def thumbnails_done(window: WallpaperWindow) -> bool:
+    results = [card.has_picture or card.failure is not None for card in cards(window)]
+    return all(results)
+
+
+def test_gallery_opens_without_waiting_for_thumbnails(
     video_library: LibraryDatabase, open_window
 ) -> None:
     window = open_window(video_library)
 
-    for name in ("h264.mp4", "vp9.webm", "av1.mkv"):
-        card = card_named(window, name)
-        assert card.thumbnail.text() == "Loading preview…"
-        assert not has_picture(card)
-
-    # Images and GIFs keep their immediate thumbnails.
-    assert has_picture(card_named(window, "still.png"))
-    assert has_picture(card_named(window, "loop.gif"))
+    assert len(cards(window)) == 5
+    assert not any(card.has_picture or card.failure for card in cards(window))
 
 
-def test_video_thumbnails_arrive_in_the_cards(
+def test_video_thumbnails_arrive_in_the_gallery(
     video_library: LibraryDatabase, open_window, wait_until
 ) -> None:
     window = open_window(video_library)
-    playable = [card_named(window, n) for n in ("h264.mp4", "vp9.webm")]
-    av1 = card_named(window, "av1.mkv")
+    window.resize(1600, 900)
+    window.show()  # painting the cells is enough to load them
 
-    assert wait_until(
-        lambda: all(has_picture(c) for c in playable)
-        and av1.thumbnail.text() != "Loading preview…"
-    )
+    grid = window.grid
+    assert wait_until(lambda: len(grid.loader._entries) == 4 and not grid.loader.busy)
 
-    assert av1.thumbnail.text() == "Video cannot be previewed"
-    assert "could be decoded" in av1.thumbnail.toolTip()
-    assert "AV1" not in av1.thumbnail.toolTip()
+    failure = card_named(window, "av1.mkv").failure
+    assert failure.text == "Video cannot be previewed"
+    assert "could be decoded" in failure.detail
+    assert "AV1" not in failure.detail
 
 
 def test_type_badges(video_library: LibraryDatabase, open_window) -> None:
     window = open_window(video_library)
 
-    def badge(name: str) -> tuple[bool, str]:
-        label = card_named(window, name).type_badge
-        return label.isVisibleTo(card_named(window, name)), label.text()
+    def badge(name: str) -> str:
+        return type_badge_text(card_named(window, name).wallpaper)
 
-    assert badge("still.png")[0] is False
-    assert badge("loop.gif") == (True, "GIF")
-    assert badge("h264.mp4") == (True, "VIDEO")
+    assert [badge(n) for n in ("still.png", "loop.gif", "h264.mp4")] == ["", "GIF", "VIDEO"]
 
 
 def test_one_video_player_for_the_whole_gallery(
     video_library: LibraryDatabase, open_window, wait_until
 ) -> None:
-    from PySide6.QtMultimedia import QMediaPlayer
-
     window = open_window(video_library)
+    assert wait_until(lambda: thumbnails_done(window))
 
-    assert len(window.findChildren(QMediaPlayer)) == 1
-    window.select_view(None, False)  # rebuilds every card
+    window.select_view(None, False)
     window.reload_gallery()
-    assert len(window.findChildren(QMediaPlayer)) == 1
+    assert wait_until(lambda: thumbnails_done(window))
+
+    assert len(all_players(window)) == 1
 
 
 def test_library_without_videos_never_loads_the_video_backend(
-    window: WallpaperWindow,
+    window: WallpaperWindow, wait_until
 ) -> None:
-    from PySide6.QtMultimedia import QMediaPlayer
-
-    assert window.video_thumbnailer is None
-    assert window.findChildren(QMediaPlayer) == []
+    assert wait_until(lambda: thumbnails_done(window))
+    assert all_players(window) == []
 
 
 def test_second_start_uses_cache_and_recorded_failures(
     video_library: LibraryDatabase, open_window, wait_until
 ) -> None:
     first = open_window(video_library)
-    assert wait_until(
-        lambda: first.video_thumbnailer is not None
-        and not first.video_thumbnailer.busy
-        and not first.video_thumbnailer.pending
-    )
+    assert wait_until(lambda: thumbnails_done(first))
 
     second = open_window(video_library)
+    assert wait_until(lambda: thumbnails_done(second))
 
     # Everything is known: no decoding, no player at all.
-    assert second.video_thumbnailer is None
-    assert has_picture(card_named(second, "h264.mp4"))
-    assert has_picture(card_named(second, "vp9.webm"))
-    assert card_named(second, "av1.mkv").thumbnail.text() == "Video cannot be previewed"
+    assert all_players(second) == []
+    assert card_named(second, "h264.mp4").has_picture
+    assert card_named(second, "av1.mkv").failure.text == "Video cannot be previewed"
 
 
 def test_timeout_shows_unavailable_and_retries_next_start(
@@ -1947,43 +1936,56 @@ def test_timeout_shows_unavailable_and_retries_next_start(
     monkeypatch.setattr(media, "VIDEO_THUMBNAIL_TIMEOUT_MS", 1)
 
     with videos_never_load():
-        first = open_window(video_library)
-        card = card_named(first, "h264.mp4")
-        assert wait_until(lambda: card.thumbnail.text() == "Preview unavailable")
+        card = card_named(open_window(video_library), "h264.mp4")
+        assert wait_until(lambda: card.has_picture or card.failure is not None)
 
-    assert "tried again" in card.thumbnail.toolTip()
+    assert card.failure.text == "Preview unavailable"
+    assert "tried again" in card.failure.detail
 
     monkeypatch.setattr(media, "VIDEO_THUMBNAIL_TIMEOUT_MS", 3000)
-    second = open_window(video_library)
-    card = card_named(second, "h264.mp4")
+    card = card_named(open_window(video_library), "h264.mp4")
 
-    assert card.thumbnail.text() == "Loading preview…"
-    assert wait_until(lambda: has_picture(card))
-
-
-def test_rebuilding_the_gallery_drops_queued_requests(
-    video_library: LibraryDatabase, open_window
-) -> None:
-    window = open_window(video_library)
-    thumbnailer = window.video_thumbnailer
-    assert thumbnailer is not None and len(thumbnailer.pending) == 2
-
-    collection = video_library.create_collection("Empty")
-    window.select_collection(collection.id)
-
-    assert thumbnailer.pending == []
+    assert wait_until(lambda: card.has_picture)
 
 
 def test_closing_the_window_stops_thumbnailing(
     video_library: LibraryDatabase, open_window
 ) -> None:
     window = open_window(video_library)
-    thumbnailer = window.video_thumbnailer
+    assert not thumbnails_done(window)
+    assert window.grid.loader.busy
 
     window.close()
 
-    assert not thumbnailer.busy
-    assert thumbnailer.pending == []
+    assert not window.grid.loader.busy
+
+
+def test_image_replaced_under_the_same_name_gets_a_new_thumbnail(
+    window: WallpaperWindow, wait_until, make_image, qapp
+) -> None:
+    card = card_named(window, "a.png")
+    path = card.wallpaper.path
+
+    def color() -> tuple[int, int, int]:
+        pixmap = window.grid.loader.get(card.wallpaper, QSize(160, 100), 10)
+        return pixmap.toImage().pixelColor(80, 50).getRgb()[:3]
+
+    assert wait_until(lambda: card.has_picture)
+    assert color()[2] > 150  # blue
+
+    make_image(path, color=(220, 10, 10))
+    # Coming back to the window is enough; no reload.
+    window.show()
+    window.activateWindow()
+    qapp.processEvents()
+    qapp.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+
+    assert wait_until(lambda: card.has_picture and color()[0] > 150)
+
+    # As after a restart: the file on disk was made again too.
+    make_image(path, color=(10, 220, 10))
+    window.reload_gallery()
+    assert wait_until(lambda: card.has_picture and color()[1] > 150)
 
 
 def test_deleting_a_video_removes_its_cached_files(
@@ -1993,35 +1995,21 @@ def test_deleting_a_video_removes_its_cached_files(
     prompts,
 ) -> None:
     # The file goes to the sandbox Trash (HOME is redirected in conftest).
-    from wallpaper_manager.wallpaper import failure_marker_path, thumbnail_path_for
+    from wallpaper_manager.wallpaper import failure_marker_path, gallery_thumbnail_path_for
 
     window = open_window(video_library)
-    assert wait_until(
-        lambda: not window.video_thumbnailer.busy
-        and not window.video_thumbnailer.pending
-    )
+    assert wait_until(lambda: thumbnails_done(window))
     av1 = card_named(window, "av1.mkv").wallpaper
     assert failure_marker_path(av1.path).exists()
 
     window.delete_wallpaper_from_library(av1)
 
     assert not failure_marker_path(av1.path).exists()
-    assert not thumbnail_path_for(av1.path).exists()
 
-
-def test_type_badges_are_not_truncated(
-    video_library: LibraryDatabase, open_window, wait_until
-) -> None:
-    window = open_window(video_library)
-    window.show()
-    QCoreApplication.processEvents()
-
-    for name in ("loop.gif", "h264.mp4"):
-        badge = card_named(window, name).type_badge
-        # The style sheet (bold, padding) applies after the card is created;
-        # the badge must still be wide enough for its text.
-        assert badge.width() >= badge.sizeHint().width()
-        assert badge.fontMetrics().horizontalAdvance(badge.text()) <= badge.contentsRect().width()
+    clip = card_named(window, "h264.mp4").wallpaper
+    assert gallery_thumbnail_path_for(clip.path).exists()
+    window.delete_wallpaper_from_library(clip)
+    assert not gallery_thumbnail_path_for(clip.path).exists()
 
 
 # --------------------------------------------------
@@ -2064,31 +2052,26 @@ def test_type_badge_follows_the_animation_format(
     window.show()
     QCoreApplication.processEvents()
 
-    def badge(name: str) -> tuple[bool, str]:
-        card = card_named(window, name)
-        return card.type_badge.isVisibleTo(card), card.type_badge.text()
+    def badge(name: str) -> str:
+        return type_badge_text(card_named(window, name).wallpaper)
 
-    assert badge("anim.webp") == (True, "WEBP")
-    assert badge("LOUD.WEBP") == (True, "WEBP")
-    assert badge("loop.gif") == (True, "GIF")
-    assert badge("still.webp")[0] is False
-
-    label = card_named(window, "anim.webp").type_badge
-    assert label.fontMetrics().horizontalAdvance("WEBP") <= label.contentsRect().width()
+    assert badge("anim.webp") == "WEBP"
+    assert badge("LOUD.WEBP") == "WEBP"
+    assert badge("loop.gif") == "GIF"
+    assert badge("still.webp") == ""
 
 
-def test_animated_webp_thumbnail_is_immediate_and_not_a_video(
-    webp_library: LibraryDatabase, open_window
+def test_animated_webp_thumbnail_does_not_need_a_player(
+    webp_library: LibraryDatabase, open_window, wait_until
 ) -> None:
     window = open_window(webp_library)
 
     for name in ("anim.webp", "LOUD.WEBP"):
         card = card_named(window, name)
-        assert has_picture(card)
-        assert card.needs_video_thumbnail is False
+        assert wait_until(lambda: card.has_picture)
 
     # The video thumbnailer (media.py) is never started for animations.
-    assert window.video_thumbnailer is None
+    assert all_players(window) == []
 
 
 def test_animated_webp_can_be_applied_from_the_window(
@@ -2148,7 +2131,7 @@ def test_reclassified_webp_is_animated_after_the_sync(
     card = card_named(window, "old.webp")
 
     assert card.wallpaper.id == record.id
-    assert card.type_badge.text() == "WEBP"
+    assert type_badge_text(card.wallpaper) == "WEBP"
     window.select_wallpaper(card.wallpaper)
     assert window.preview.movie.state() == QMovie.MovieState.Running
     assert window.apply_button.isEnabled()
@@ -2182,7 +2165,7 @@ def test_still_image_preview_is_unchanged(
     db.add_wallpaper(make_image(tmp_path / name), "image")
     window = open_window(db)
 
-    window.select_wallpaper(window.cards[0].wallpaper)
+    window.select_wallpaper(cards(window)[0].wallpaper)
 
     assert not window.preview_image.pixmap().isNull()
     assert window.preview.currentWidget() is window.preview_image
@@ -2227,7 +2210,8 @@ def test_closing_during_playback_leaves_no_active_player(
     window = open_window(video_library)
     window.select_wallpaper(card_named(window, "h264.mp4").wallpaper)
     assert wait_until(lambda: window.preview.is_playing_video)
-    assert window.video_thumbnailer is not None
+    wait_until(lambda: thumbnails_done(window))
+    assert len(all_players(window)) == 2
 
     window.close()
 
@@ -2274,12 +2258,12 @@ def test_definitive_preview_failure_updates_a_card_without_thumbnail(
 ) -> None:
     window = open_window(video_library)
     card = card_named(window, "av1.mkv")
-    assert card.thumbnail.text() == "Loading preview…"
+    assert card.failure is None
 
     window.on_preview_failed(card.wallpaper.path, "Reason.", True)
 
-    assert card.thumbnail.text() == "Video cannot be previewed"
-    assert card.thumbnail.toolTip() == "Reason."
+    assert card.failure.text == "Video cannot be previewed"
+    assert card.index.data(Qt.ItemDataRole.ToolTipRole) == "Reason."
 
 
 def test_temporary_preview_failure_leaves_the_card_alone(
@@ -2290,7 +2274,7 @@ def test_temporary_preview_failure_leaves_the_card_alone(
 
     window.on_preview_failed(card.wallpaper.path, "Reason.", False)
 
-    assert card.thumbnail.text() == "Loading preview…"
+    assert card.failure is None
 
 
 def test_av1_preview_shows_a_generic_message(
@@ -2373,14 +2357,16 @@ def test_cancelling_the_file_dialog_changes_nothing(adding, prompts, populated) 
     assert not window.library_dir.exists() or not any(window.library_dir.iterdir())
 
 
-def test_adding_an_image_refreshes_the_gallery(adding, prompts, make_image) -> None:
+def test_adding_an_image_refreshes_the_gallery(
+    adding, prompts, make_image, wait_until
+) -> None:
     window, downloads = adding
     prompts.files_to_add = [make_image(downloads / "new.png", color=(201, 7, 99))]
 
     window.add_button.click()
 
     card = card_named(window, "new.png")
-    assert not card.thumbnail.pixmap().isNull()
+    assert wait_until(lambda: card.has_picture)
     assert window.count_label.text() == "Added 1 wallpaper"
     assert prompts.import_reports == []  # nothing to report
     assert (window.library_dir / "new.png").exists()
@@ -2398,9 +2384,9 @@ def test_adding_a_gif_and_a_video(adding, prompts, make_image, wait_until) -> No
     window.add_button.click()
 
     gif, clip = card_named(window, "loop.gif"), card_named(window, "clip.webm")
-    assert gif.type_badge.text() == "GIF"
-    assert clip.type_badge.text() == "VIDEO"
-    assert wait_until(lambda: not clip.thumbnail.pixmap().isNull())
+    assert type_badge_text(gif.wallpaper) == "GIF"
+    assert type_badge_text(clip.wallpaper) == "VIDEO"
+    assert wait_until(lambda: clip.has_picture)
     window.select_wallpaper(clip.wallpaper)
     assert window.apply_button.isEnabled()
     assert window.count_label.text() == "Added 2 wallpapers"
@@ -2438,7 +2424,7 @@ def test_adding_keeps_search_selection_and_scroll(
     qapp.processEvents()
     selected = card_named(window, "m05.png").wallpaper
     window.select_wallpaper(selected)
-    bar = window.scroll_area.verticalScrollBar()
+    bar = window.grid.verticalScrollBar()
     bar.setValue(bar.maximum())
     position = bar.value()
     assert position > 0
@@ -2450,7 +2436,7 @@ def test_adding_keeps_search_selection_and_scroll(
     assert window.search_input.text() == "m"
     assert "m99.png" in visible_names(window)
     assert window.selected_wallpaper.id == selected.id
-    assert card_named(window, "m05.png").property("selected") is True
+    assert card_named(window, "m05.png").selected is True
     assert bar.value() == position
 
 
@@ -2621,7 +2607,7 @@ def show_at(window: WallpaperWindow, width: int, height: int) -> None:
     window.show()
     window.resize(width, height)
     settle()
-    window.select_wallpaper(window.cards[0].wallpaper)
+    window.select_wallpaper(cards(window)[0].wallpaper)
     settle()
 
 
@@ -2713,22 +2699,17 @@ def assert_apply_is_pinned(window: WallpaperWindow) -> None:
 
 
 def assert_grid_fits(window: WallpaperWindow) -> None:
-    viewport = window.scroll_area.viewport()
-    in_grid = [card for card in window.cards if window.grid.indexOf(card) >= 0]
-    columns = {window.grid.getItemPosition(window.grid.indexOf(c))[1] for c in in_grid}
+    grid = window.grid
+    rects = [card.rect for card in cards(window) if card.index.isValid()]
 
-    assert not window.scroll_area.horizontalScrollBar().isVisible()
-    assert window.grid_widget.width() <= viewport.width()
-    assert window.grid_columns == window.columns_for_viewport()
-    assert len(columns) == min(window.grid_columns, len(in_grid))
-    for card in in_grid:
-        right = card.mapTo(viewport, QPoint(card.width(), 0)).x()
-        assert right <= viewport.width()
+    assert not grid.horizontalScrollBar().isVisible()
+    assert len({rect.x() for rect in rects}) == min(grid.visible_columns, len(rects))
+    assert all(rect.right() < grid.viewport().width() for rect in rects)
 
 
 @pytest.mark.parametrize(
     ("width", "height", "columns"),
-    [(1150, 720, 2), (1280, 720, 3), (1920, 1080, 6)],
+    [(1150, 720, 3), (1280, 720, 3), (1920, 1080, 3)],
 )
 def test_large_window_layout(
     layout_library: LibraryDatabase, open_window, width: int, height: int, columns: int
@@ -2751,7 +2732,7 @@ def test_large_window_layout(
     )
     assert long_name.displayed_text().endswith("…")
 
-    assert window.grid_columns == columns
+    assert window.grid.visible_columns == columns
     assert_grid_fits(window)
 
     # The narrow-layout buttons are hidden and take no room.
@@ -2767,7 +2748,10 @@ def test_large_window_layout(
     search_right = window.search_input.mapTo(
         window.gallery, QPoint(window.search_input.width(), 0)
     )
-    assert header_right.x() == search_right.x()
+    slider = window.columns_slider
+    slider_right = slider.mapTo(window.gallery, QPoint(slider.width(), 0))
+    assert header_right.x() == slider_right.x()
+    assert search_right.x() < slider.mapTo(window.gallery, QPoint(0, 0)).x()
 
 
 def test_texts_show_the_background_of_their_panel(
@@ -2781,7 +2765,6 @@ def test_texts_show_the_background_of_their_panel(
     settle()
 
     panel = theme.FALLBACK.surface
-    selected_card = theme.selected_card(theme.FALLBACK)
     expected = [
         (widget, panel)
         for side in (window.sidebar, window.preview_panel)
@@ -2790,7 +2773,6 @@ def test_texts_show_the_background_of_their_panel(
     ]
     assert window.sound_check in [widget for widget, _ in expected]
     expected.append((window.preview, panel))  # outside its rounded corners
-    expected.append((window.cards[0].name, selected_card))
 
     picture = window.grab().toImage()
 
@@ -2896,36 +2878,17 @@ def test_columns_follow_the_viewport_when_shrinking_and_growing(
 ) -> None:
     window = open_window(layout_library)
 
+    window.columns_slider.setValue(5)
     show_at(window, 1920, 1080)
-    assert window.grid_columns == 6
+    assert window.grid.visible_columns == 5
     assert_grid_fits(window)
 
     show_at(window, 950, 720)
-    assert window.grid_columns == 1
+    assert window.grid.visible_columns == 3
     assert_grid_fits(window)
 
     show_at(window, 1920, 1080)
-    assert window.grid_columns == 6
-    assert_grid_fits(window)
-
-
-def test_columns_follow_the_vertical_scroll_bar(
-    layout_library: LibraryDatabase, open_window
-) -> None:
-    # Without a scroll bar the viewport fits 3 columns; with one, only 2.
-    window = open_window(layout_library)
-    show_at(window, 1214, 720)
-
-    window.search_input.setText("wall-1")  # 2 cards: no scroll bar
-    settle()
-    assert not window.scroll_area.verticalScrollBar().isVisible()
-    assert window.grid_columns == 3
-    assert_grid_fits(window)
-
-    window.search_input.clear()  # 12 cards: the scroll bar appears
-    settle()
-    assert window.scroll_area.verticalScrollBar().isVisible()
-    assert window.grid_columns == 2
+    assert window.grid.visible_columns == 5
     assert_grid_fits(window)
 
 
@@ -2935,7 +2898,7 @@ def test_gallery_never_scrolls_horizontally(
     window = open_window(layout_library)
 
     assert (
-        window.scroll_area.horizontalScrollBarPolicy()
+        window.grid.horizontalScrollBarPolicy()
         == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
     )
 
@@ -2965,7 +2928,7 @@ def test_wide_layout_threshold(layout_library: LibraryDatabase, open_window) -> 
     show_at(window, WIDE_LAYOUT_MIN_WIDTH, 600)
     assert not window.narrow_layout
     assert window.preview_panel.isVisible() and window.gallery.isVisible()
-    assert window.grid_columns == 1
+    assert window.grid.visible_columns == 1
     assert_grid_fits(window)
     assert_inside_window(window, window.preview_panel)
 
@@ -3006,7 +2969,7 @@ def test_narrow_window_shows_sidebar_and_gallery(
         window.details_button,
         window.quick_apply_button,
         window.search_input,
-        window.scroll_area,
+        window.grid,
     ):
         assert_inside_window(window, widget)
 
@@ -3023,19 +2986,16 @@ def test_narrow_window_shows_sidebar_and_gallery(
     for button in (*window.collection_buttons.values(), window.new_collection_button):
         assert_reachable(sidebar, button)
 
-    assert window.grid_columns == 1
+    assert window.grid.visible_columns == min(3, (window.grid.width() - 26) // 134)
     assert_grid_fits(window)
-    # Every card can be scrolled to: its top and its bottom. Below about
-    # 340 px of height the grid's viewport is shorter than one card (165 px),
-    # so a card is never seen whole there, but no part is out of reach.
-    bar = window.scroll_area.verticalScrollBar()
-    viewport_height = window.scroll_area.viewport().height()
-    for card in window.cards:
-        assert card.y() >= 0
-        assert card.y() + card.height() <= bar.maximum() + viewport_height
+    # Every wallpaper can be scrolled to, to its last line.
+    last = cards(window)[-1]
+    window.grid.scrollToBottom()
+    settle()
+    assert last.rect.bottom() < window.grid.viewport().height()
 
     # Every action of the hidden preview stays in the card's menu.
-    texts = card_menu_texts(window, window.cards[0])
+    texts = card_menu_texts(window, cards(window)[0])
     assert "Apply wallpaper" in texts
     assert any("favorites" in t for t in texts)
 
@@ -3075,7 +3035,7 @@ def test_details_replaces_the_gallery_with_the_preview(
     assert not window.showing_details
     assert window.gallery.isVisible() and not window.preview_panel.isVisible()
     assert window.selected_wallpaper.id == selected.id
-    assert card_named(window, selected.filename).property("selected") is True
+    assert card_named(window, selected.filename).selected is True
 
 
 def test_quick_apply_works_from_the_narrow_gallery(
@@ -3090,8 +3050,8 @@ def test_quick_apply_works_from_the_narrow_gallery(
     button = window.quick_apply_button
     assert button.isVisible() and not button.isEnabled()  # nothing selected
 
-    name = window.cards[0].wallpaper.filename
-    window.select_wallpaper(window.cards[0].wallpaper)
+    name = cards(window)[0].wallpaper.filename
+    window.select_wallpaper(cards(window)[0].wallpaper)
     width = button.width()
     button.click()
     settle()
@@ -3102,7 +3062,7 @@ def test_quick_apply_works_from_the_narrow_gallery(
     # The confirmation leaves the header's other widgets their room.
     assert abs(button.width() - width) <= 6
 
-    window.select_wallpaper(window.cards[1].wallpaper)
+    window.select_wallpaper(cards(window)[1].wallpaper)
     assert button.text() == "Apply"
     window.clear_preview()
     assert not button.isEnabled()
@@ -3115,16 +3075,16 @@ def test_double_click_applies_the_card(
     calls = record_applies(monkeypatch)
     window = open_window(layout_library)
     show_at(window, *size)
-    card = window.cards[1]
+    card = cards(window)[1]
     name = card.wallpaper.filename
 
-    QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+    card.click()
     assert calls == []  # one click only selects
 
-    QTest.mouseDClick(card, Qt.MouseButton.RightButton)
+    card.double_click(Qt.MouseButton.RightButton)
     assert calls == []
 
-    QTest.mouseDClick(card, Qt.MouseButton.LeftButton)
+    card.double_click()
     assert calls == [("apply", name, False), ("theme", name)]
     assert window.selected_wallpaper.id == card.wallpaper.id
     assert window.apply_button.text() == "Applied!"
@@ -3134,11 +3094,13 @@ def test_double_click_does_not_reload_the_preview(
     media_window: WallpaperWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = record_applies(monkeypatch)
+    media_window.show()
+    settle()
     card = card_named(media_window, "loop.gif")
 
-    QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+    card.click()
     movie = media_window.preview.movie
-    QTest.mouseDClick(card, Qt.MouseButton.LeftButton)
+    card.double_click()
 
     assert calls == [("apply", "loop.gif", False), ("theme", "loop.gif")]
     assert media_window.preview.movie is movie
@@ -3154,7 +3116,7 @@ def test_details_needs_a_selection(layout_library: LibraryDatabase, open_window)
     window.show_details()
     assert not window.showing_details
 
-    window.select_wallpaper(window.cards[0].wallpaper)
+    window.select_wallpaper(cards(window)[0].wallpaper)
     assert window.details_button.isEnabled()
 
 
@@ -3298,3 +3260,159 @@ def test_video_selected_while_hidden_plays_only_in_details(
 
     window.details_button.click()
     assert wait_until(lambda: video_playing(window))
+
+
+# --------------------------------------------------
+# Gallery: mouse and keyboard, columns, empty views
+# --------------------------------------------------
+
+
+def test_click_shows_the_preview_and_the_menu_its_actions(
+    window: WallpaperWindow, monkeypatch
+) -> None:
+    shown = []
+    monkeypatch.setattr(
+        window, "show_card_menu", lambda wallpaper, at: shown.append(wallpaper.filename)
+    )
+    window.grid.menu_requested.disconnect()
+    window.grid.menu_requested.connect(window.show_card_menu)
+    window.show()
+    settle()
+
+    card_named(window, "b.png").click()
+    assert window.preview_name.text() == "b.png"
+    assert card_named(window, "b.png").selected
+
+    centre = card_named(window, "c.png").rect.center()
+    viewport = window.grid.viewport()
+    QCoreApplication.sendEvent(
+        viewport,
+        QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, centre, viewport.mapToGlobal(centre)
+        ),
+    )
+    assert shown == ["c.png"]
+
+
+def test_arrows_load_the_preview_once_they_rest(
+    window: WallpaperWindow, wait_until, monkeypatch
+) -> None:
+    loaded = []
+    real = window.preview.show_image
+    monkeypatch.setattr(
+        window.preview, "show_image", lambda path: loaded.append(path.name) or real(path)
+    )
+    window.show()
+    settle()
+    card_named(window, "a.png").click()
+
+    for _ in range(3):
+        QTest.keyClick(window.grid, Qt.Key.Key_Right)
+    assert card_named(window, "d.png").selected
+
+    assert wait_until(lambda: window.preview_name.text() == "d.png")
+    assert loaded == ["a.png", "d.png"]
+    assert window.selected_wallpaper.filename == "d.png"
+
+
+def test_leaving_the_view_forgets_a_pending_preview(
+    window: WallpaperWindow, populated
+) -> None:
+    _, space, _ = populated
+    window.show()
+    settle()
+    card_named(window, "a.png").click()
+    QTest.keyClick(window.grid, Qt.Key.Key_Right)
+
+    window.select_collection(space.id)
+
+    assert not window.preview_timer.isActive()
+    assert window.selected_wallpaper is None
+
+
+def test_number_of_columns_is_remembered(populated, open_window) -> None:
+    db, _, _ = populated
+    window = open_window(db)
+    assert (window.columns_slider.value(), window.grid.columns) == (3, 3)
+
+    window.columns_slider.setValue(5)
+    assert window.grid.columns == 5
+
+    assert open_window(db).grid.columns == 5
+
+
+@pytest.mark.parametrize(
+    ("saved", "expected"), [(1, 2), (99, 5), ("4", 3), (True, 3), (None, 3), (4.0, 3)]
+)
+def test_invalid_saved_columns(populated, open_window, saved, expected) -> None:
+    settings.set_value(settings.GALLERY_COLUMNS, saved)
+    assert open_window(populated[0]).grid.columns == expected
+
+
+def test_unsaved_columns_still_apply(window: WallpaperWindow, monkeypatch) -> None:
+    def refuse(key, value):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(settings, "set_value", refuse)
+    window.columns_slider.setValue(4)
+    assert window.grid.columns == 4
+
+
+def empty_message(window: WallpaperWindow) -> str | None:
+    if window.gallery_pages.currentWidget() is window.grid:
+        return None
+    return window.empty_title.text()
+
+
+def test_empty_library(qapp, db: LibraryDatabase, open_window) -> None:
+    window = open_window(db)
+    assert empty_message(window) == "No wallpapers yet"
+    assert "Add images" in window.empty_text.text()
+
+
+def test_empty_views_and_search(window: WallpaperWindow, populated) -> None:
+    db, _, _ = populated
+    assert empty_message(window) is None
+
+    window.search_input.setText("nothing like this")
+    assert empty_message(window) == "No wallpaper matches this search."
+    assert window.empty_text.isHidden()
+    window.search_input.clear()
+    assert empty_message(window) is None
+
+    window.select_favorites()
+    assert empty_message(window) == "No favorites yet"
+
+    window.select_collection(db.create_collection("Empty").id)
+    assert empty_message(window) == "This collection is empty"
+
+    window.select_collection(None)
+    assert empty_message(window) is None
+
+
+def test_removing_the_last_wallpaper_shows_the_empty_message(
+    window: WallpaperWindow, populated
+) -> None:
+    db, _, _ = populated
+    favorite(db, window, "a.png")
+    window.select_favorites()
+    assert empty_message(window) is None
+
+    window.set_wallpaper_favorite(cards(window)[0].wallpaper, False)
+
+    assert empty_message(window) == "No favorites yet"
+
+
+@pytest.mark.parametrize(("width", "height"), [(1150, 720), *NARROW_SIZES])
+def test_empty_message_fits(
+    db: LibraryDatabase, open_window, width: int, height: int
+) -> None:
+    window = open_window(db)
+    window.show()
+    window.select_collection(db.create_collection("Empty").id)
+    window.resize(width, height)
+    settle()
+
+    for label in (window.empty_title, window.empty_text):
+        assert_inside_window(window, label)
+        assert label.height() >= label.heightForWidth(label.width())

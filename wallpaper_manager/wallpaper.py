@@ -15,7 +15,6 @@ from .config import (
     WALLPAPER_MODE,
     SUPPORTED_FORMATS,
     THUMBNAIL_DIR,
-    THUMBNAIL_SIZE,
     VIDEO_FORMATS,
 )
 from .containers import ContainerError, check_video_container
@@ -535,7 +534,11 @@ def stop_awww() -> None:
 
 
 def thumbnail_path_for(path: Path) -> Path:
-    """Return the cache location of a wallpaper's thumbnail."""
+    """The cache name of a wallpaper's files.
+
+    Version 0.1.0 kept a small thumbnail there; it is only ever deleted, with
+    its wallpaper.
+    """
 
     identifier = hashlib.sha256(
         str(path.resolve()).encode()
@@ -557,27 +560,10 @@ def failure_marker_path(path: Path) -> Path:
     return thumbnail_path_for(path).with_suffix(".unsupported")
 
 
-def cached_thumbnail(path: Path) -> Path | None:
-    """Return the cached thumbnail if it is newer than the file, else None."""
-
-    thumbnail_path = thumbnail_path_for(path)
-
-    try:
-        if thumbnail_path.stat().st_mtime >= path.stat().st_mtime:
-            return thumbnail_path
-    except OSError:
-        pass
-
-    return None
-
-
 def remove_thumbnail(path: Path) -> None:
     """Delete the cached thumbnails and failure marker, if any.
 
-    Failures are logged, not raised. Needed after deleting a wallpaper:
-    shutil.copy2() keeps the original modification time, so a later file at
-    the same path could look older than the stale thumbnail, which would
-    then be shown.
+    For a wallpaper that was deleted. Failures are logged, not raised.
     """
 
     for cached in (
@@ -594,36 +580,3 @@ def remove_thumbnail(path: Path) -> None:
                 path,
                 error,
             )
-
-
-def generate_thumbnail(path: Path) -> Path:
-    """Generate and cache the thumbnail of an image or GIF.
-
-    For a GIF, Pillow only decodes the first frame. Videos are handled by
-    media.VideoThumbnailer, asynchronously.
-    """
-
-    path = path.resolve()
-
-    if path.suffix.lower() in VIDEO_FORMATS:
-        raise ValueError("video thumbnails are made by VideoThumbnailer")
-
-    THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
-
-    thumbnail_path = thumbnail_path_for(path)
-
-    cached = cached_thumbnail(path)
-    if cached is not None:
-        return cached
-
-    with Image.open(path) as image:
-        image.thumbnail(THUMBNAIL_SIZE)
-
-        image.convert("RGB").save(
-            thumbnail_path,
-            "JPEG",
-            quality=85,
-            optimize=True,
-        )
-
-    return thumbnail_path

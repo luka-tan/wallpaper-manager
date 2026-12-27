@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
-from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import QMediaPlayer
 
 from wallpaper_manager import media
@@ -19,16 +18,15 @@ from wallpaper_manager.media import (
     MESSAGE_TIMEOUT,
     MESSAGE_UNREADABLE,
     VideoThumbnailer,
-    fit_thumbnail,
     read_failure_marker,
     thumbnail_position_ms,
     write_failure_marker,
 )
+from wallpaper_manager.thumbnails import cached_gallery_thumbnail, save_video_thumbnail
 from wallpaper_manager.wallpaper import (
-    cached_thumbnail,
     failure_marker_path,
+    gallery_thumbnail_path_for,
     remove_thumbnail,
-    thumbnail_path_for,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
@@ -70,7 +68,7 @@ def make_thumbnailer(qapp):
     created: list[VideoThumbnailer] = []
 
     def factory(**kwargs) -> tuple[VideoThumbnailer, Results]:
-        thumbnailer = VideoThumbnailer(**kwargs)
+        thumbnailer = VideoThumbnailer(save_video_thumbnail, **kwargs)
         results = Results()
 
         def on_ready(path, thumb):
@@ -106,18 +104,6 @@ def test_thumbnail_position(duration: int, expected: int) -> None:
     assert thumbnail_position_ms(duration) == expected
 
 
-@pytest.mark.parametrize(
-    ("size", "expected"),
-    [((1920, 1080), (320, 180)), ((1000, 2000), (100, 200)), ((128, 72), (128, 72))],
-)
-def test_fit_thumbnail_shrinks_but_never_enlarges(size, expected) -> None:
-    image = QImage(*size, QImage.Format.Format_RGB32)
-
-    fitted = fit_thumbnail(image)
-
-    assert (fitted.width(), fitted.height()) == expected
-
-
 # --------------------------------------------------
 # Successful thumbnails
 # --------------------------------------------------
@@ -134,11 +120,11 @@ def test_thumbnail_is_made_for_supported_videos(
 
     assert wait_until(lambda: results.count == 1)
     assert results.failed == []
-    assert results.ready == [(path, thumbnail_path_for(path))]
-    with Image.open(thumbnail_path_for(path)) as image:
+    assert results.ready == [(path, gallery_thumbnail_path_for(path))]
+    with Image.open(gallery_thumbnail_path_for(path)) as image:
         assert image.format == "JPEG"
-        assert image.size == (128, 72)
-    assert cached_thumbnail(path) == thumbnail_path_for(path)
+        assert image.size == (115, 72)  # 16:10
+    assert cached_gallery_thumbnail(path) == gallery_thumbnail_path_for(path)
     assert not failure_marker_path(path).exists()
     assert not thumbnailer.busy
 
@@ -168,10 +154,10 @@ def test_changed_video_invalidates_cached_thumbnail(
     thumbnailer.request(path)
     assert wait_until(lambda: results.count == 1)
 
-    newer = thumbnail_path_for(path).stat().st_mtime + 10
+    newer = gallery_thumbnail_path_for(path).stat().st_mtime + 10
     os.utime(path, (newer, newer))
 
-    assert cached_thumbnail(path) is None
+    assert cached_gallery_thumbnail(path) is None
 
 
 # --------------------------------------------------
@@ -197,7 +183,7 @@ def test_definitive_failures_are_recorded(
     assert wait_until(lambda: results.count == 1)
     assert results.failed == [(path, message, True)]
     assert read_failure_marker(path) == message
-    assert not thumbnail_path_for(path).exists()
+    assert not gallery_thumbnail_path_for(path).exists()
 
 
 def test_unreadable_file_is_recorded(
@@ -252,7 +238,7 @@ def test_timeout_is_not_recorded_and_retry_works(
     patient, results = make_thumbnailer()
     patient.request(path)
     assert wait_until(lambda: results.count == 1)
-    assert results.ready == [(path, thumbnail_path_for(path))]
+    assert results.ready == [(path, gallery_thumbnail_path_for(path))]
 
 
 def test_player_error_other_than_format_is_temporary(
@@ -273,7 +259,7 @@ def test_player_error_other_than_format_is_temporary(
 
 def test_save_failure_is_temporary(tmp_path: Path, make_thumbnailer, wait_until) -> None:
     path = video(tmp_path, "h264.mp4")
-    thumbnail_path_for(path).mkdir(parents=True)  # a directory blocks the file
+    gallery_thumbnail_path_for(path).mkdir(parents=True)  # a directory blocks the file
     thumbnailer, results = make_thumbnailer()
 
     thumbnailer.request(path)
@@ -283,8 +269,8 @@ def test_save_failure_is_temporary(tmp_path: Path, make_thumbnailer, wait_until)
     assert not definitive
     assert message.startswith("The thumbnail could not be saved")
     assert not failure_marker_path(path).exists()
-    assert [p.name for p in thumbnail_path_for(path).parent.iterdir()] == [
-        thumbnail_path_for(path).name  # no temporary file left behind
+    assert [p.name for p in gallery_thumbnail_path_for(path).parent.iterdir()] == [
+        gallery_thumbnail_path_for(path).name  # no temporary file left behind
     ]
 
 

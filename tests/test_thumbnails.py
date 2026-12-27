@@ -26,8 +26,8 @@ from wallpaper_manager.thumbnails import (
 )
 from wallpaper_manager.wallpaper import (
     gallery_thumbnail_path_for,
-    generate_thumbnail,
     remove_thumbnail,
+    thumbnail_path_for,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
@@ -108,14 +108,21 @@ def test_every_image_mode_is_accepted(tmp_path: Path, mode: str) -> None:
     assert make_image_thumbnail(path).is_file()
 
 
-def test_the_small_cache_is_left_alone(tmp_path: Path) -> None:
+def old_thumbnail(path: Path) -> Path:
+    """As version 0.1.0 left it."""
+
+    thumbnail = thumbnail_path_for(path)
+    thumbnail.parent.mkdir(parents=True, exist_ok=True)
+    thumbnail.write_bytes(b"old")
+    return thumbnail
+
+
+def test_the_old_cache_is_left_alone(tmp_path: Path) -> None:
     path = picture(tmp_path / "a.png")
-    small = generate_thumbnail(path)
-    before = small.read_bytes()
+    old = old_thumbnail(path)
 
-    large = make_image_thumbnail(path)
-
-    assert large != small and small.read_bytes() == before
+    assert make_image_thumbnail(path) != old
+    assert old.read_bytes() == b"old"
 
 
 def test_a_replaced_file_gets_a_new_thumbnail_even_if_it_is_older(tmp_path: Path) -> None:
@@ -141,7 +148,7 @@ def test_failed_write_leaves_no_file(tmp_path: Path) -> None:
 
 def test_removing_a_wallpaper_removes_both_thumbnails(tmp_path: Path) -> None:
     path = picture(tmp_path / "a.png")
-    made = [generate_thumbnail(path), make_image_thumbnail(path)]
+    made = [old_thumbnail(path), make_image_thumbnail(path)]
 
     remove_thumbnail(path)
 

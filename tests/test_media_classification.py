@@ -10,13 +10,13 @@ from PIL import Image
 from wallpaper_manager import wallpaper as wallpaper_module
 from wallpaper_manager.database import LibraryDatabase
 from wallpaper_manager.migration import sync_library
+from wallpaper_manager.thumbnails import make_image_thumbnail
 from wallpaper_manager.wallpaper import (
     MissingProgramError,
     UnsupportedFileError,
     apply_wallpaper,
     can_apply,
     classify_file,
-    generate_thumbnail,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "media"
@@ -261,23 +261,9 @@ def test_can_apply_depends_on_type(db: LibraryDatabase, tmp_path: Path) -> None:
 def test_gif_thumbnail_uses_first_frame(tmp_path: Path, make_image) -> None:
     path = make_image(tmp_path / "loop.gif", color=(200, 0, 0), frames=3)
 
-    thumbnail = generate_thumbnail(path)
+    thumbnail = make_image_thumbnail(path)
 
     with Image.open(thumbnail) as image:
         assert image.format == "JPEG"
         red, green, blue = image.convert("RGB").getpixel((5, 5))
         assert red > 150 and green < 60 and blue < 60
-
-
-def test_pillow_thumbnail_refuses_videos_without_reading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = shutil.copy(FIXTURES / "h264.mp4", tmp_path / "clip.mp4")
-
-    def no_pillow(*args, **kwargs):
-        raise AssertionError("Pillow must not open videos")
-
-    monkeypatch.setattr(wallpaper_module.Image, "open", no_pillow)
-
-    with pytest.raises(ValueError, match="made by VideoThumbnailer"):
-        generate_thumbnail(Path(path))

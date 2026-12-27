@@ -7,11 +7,11 @@ import pytest
 from wallpaper_manager.database import LibraryDatabase, NotFoundError
 from wallpaper_manager.migration import sync_library
 from wallpaper_manager.trash import TrashError, TrashedFile, move_to_trash
+from wallpaper_manager.thumbnails import make_image_thumbnail
 from wallpaper_manager.wallpaper import (
     DeletionError,
     InconsistentDeletionError,
     delete_wallpaper_permanently,
-    generate_thumbnail,
     get_wallpapers,
     thumbnail_path_for,
 )
@@ -276,8 +276,8 @@ def test_delete_removes_cached_thumbnail(
     trash_dir: Path,
 ) -> None:
     first, second, _, _ = two_same_named
-    thumbnail = generate_thumbnail(first.path)
-    other_thumbnail = generate_thumbnail(second.path)
+    thumbnail = make_image_thumbnail(first.path)
+    other_thumbnail = make_image_thumbnail(second.path)
 
     delete_wallpaper_permanently(db, first.id, trash=checked_trash(trash_dir))
 

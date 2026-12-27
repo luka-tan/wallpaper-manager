@@ -10,6 +10,7 @@ from PIL import Image
 from wallpaper_manager import wallpaper as wallpaper_module
 from wallpaper_manager.database import LibraryDatabase
 from wallpaper_manager.migration import sync_library
+from wallpaper_manager.thumbnails import make_image_thumbnail
 from wallpaper_manager.wallpaper import (
     MissingProgramError,
     UnsupportedFileError,
@@ -17,7 +18,6 @@ from wallpaper_manager.wallpaper import (
     apply_wallpaper,
     classify_file,
     detect_webp_type,
-    generate_thumbnail,
     webp_animation_flag,
 )
 
@@ -282,7 +282,7 @@ def test_apply_still_works_for_still_webp(
 
 
 def test_animated_webp_thumbnail_uses_first_frame(tmp_path: Path) -> None:
-    thumbnail = generate_thumbnail(make_animated_webp(tmp_path / "a.webp"))
+    thumbnail = make_image_thumbnail(make_animated_webp(tmp_path / "a.webp"))
 
     with Image.open(thumbnail) as image:
         assert image.format == "JPEG"

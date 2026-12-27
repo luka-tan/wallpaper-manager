@@ -11,6 +11,7 @@ from typing import Any
 from .config import SETTINGS_PATH
 
 VIDEO_SOUND = "video_sound"
+GALLERY_COLUMNS = "gallery_columns"
 
 # The last wallpaper applied, restored at login ("--restore").
 LAST_WALLPAPER = "last_wallpaper"
@@ -28,6 +29,16 @@ def load_settings() -> dict[str, Any]:
 def get_bool(key: str, default: bool = False) -> bool:
     value = load_settings().get(key, default)
     return value if isinstance(value, bool) else default
+
+
+def get_int(key: str, default: int, lowest: int, highest: int) -> int:
+    value = load_settings().get(key, default)
+
+    # In Python, True is also an int.
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+
+    return max(lowest, min(highest, value))
 
 
 def set_value(key: str, value: Any) -> None:

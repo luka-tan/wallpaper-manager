@@ -289,6 +289,13 @@ class ThumbnailLoader(QObject):
         if self._videos is not None:
             self._videos.clear_pending()
 
+        self.forget_changed()
+
+    def forget_changed(self) -> bool:
+        """Drop the thumbnails of files changed since; True if there were."""
+
+        found = False
+
         for path, entry in list(self._entries.items()):
             try:
                 unchanged = path.stat().st_mtime_ns == entry.mtime_ns
@@ -297,6 +304,16 @@ class ThumbnailLoader(QObject):
 
             if not unchanged:
                 self._drop(path)
+                found = True
+
+        return found
+
+    def set_failure(self, path: Path, detail: str) -> None:
+        """Record that a video cannot be shown, unless it has a thumbnail."""
+
+        if path not in self._entries:
+            self._failures[path] = Failure(VIDEO_UNSUPPORTED_TEXT, detail)
+            self.changed.emit(path)
 
     def stop(self) -> None:
         """Finish the thumbnails being made (a fraction of a second) and
@@ -363,6 +380,7 @@ class ThumbnailLoader(QObject):
 
     def _keep(self, path: Path, entry: _Entry) -> None:
         self._drop(path)
+        self._failures.pop(path, None)
         self._entries[path] = entry
         self._memory_used += entry.bytes
 
@@ -379,7 +397,7 @@ class ThumbnailLoader(QObject):
 
     def _decode_video(self, path: Path) -> None:
         if self._videos is None:
-            self._videos = VideoThumbnailer(self, save=save_video_thumbnail)
+            self._videos = VideoThumbnailer(save_video_thumbnail, self)
             self._videos.ready.connect(self._on_video_ready)
             self._videos.failed.connect(self._on_video_failed)
 
@@ -388,6 +406,7 @@ class ThumbnailLoader(QObject):
 
     def _on_video_ready(self, video: Path, thumbnail: Path) -> None:
         self._decoding.discard(video)
+        self._failures.pop(video, None)
         self.changed.emit(video)  # asked for again if it is still visible
 
     def _on_video_failed(self, video: Path, message: str, definitive: bool) -> None:

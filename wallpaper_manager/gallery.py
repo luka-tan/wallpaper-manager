@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEvent,
     QItemSelectionModel,
     QModelIndex,
     QPoint,
@@ -39,7 +40,7 @@ DEFAULT_COLUMNS = 3
 # On a narrow window there are fewer columns than asked for.
 MIN_IMAGE_WIDTH = 120
 
-SIDE_MARGIN = 24
+SIDE_MARGIN = 20
 BOTTOM_MARGIN = 16
 COLUMN_GAP = 14
 ROW_GAP = 18
@@ -269,7 +270,7 @@ def image_height(width: int) -> int:
 
 
 class WallpaperGrid(QListView):
-    selection_changed = Signal(object)  # Wallpaper
+    selection_changed = Signal(object)  # Wallpaper (with the keyboard)
     wallpaper_clicked = Signal(object)  # Wallpaper (left button)
     wallpaper_double_clicked = Signal(object)  # Wallpaper (left button)
     menu_requested = Signal(object, QPoint)  # Wallpaper, global position
@@ -342,6 +343,12 @@ class WallpaperGrid(QListView):
         self._show_matches()
 
     @property
+    def count(self) -> int:
+        """How many wallpapers there are, hidden by the search or not."""
+
+        return len(self._wallpapers)
+
+    @property
     def shown_count(self) -> int:
         return self._model.rowCount()
 
@@ -350,6 +357,17 @@ class WallpaperGrid(QListView):
             self._model.index(row).data(WALLPAPER_ROLE)
             for row in range(self.shown_count)
         ]
+
+    def check_files(self) -> None:
+        """Update the thumbnails of the files changed since they were made."""
+
+        if self.loader.forget_changed():
+            self.viewport().update()
+
+    def show_failure(self, path: Path, detail: str) -> None:
+        """Say that a video cannot be shown, unless it has a thumbnail."""
+
+        self.loader.set_failure(path, detail)
 
     def _show_matches(self) -> None:
         position = self.verticalScrollBar().value()
@@ -428,8 +446,13 @@ class WallpaperGrid(QListView):
         """The width for cells: the same with and without a scroll bar, so
         that showing the bar never changes the layout."""
 
-        # The right margin holds the scroll bar.
-        return self.width() - 2 * (SIDE_MARGIN - COLUMN_GAP // 2)
+        margin = SIDE_MARGIN - COLUMN_GAP // 2
+        bar = self.style().pixelMetric(
+            QStyle.PixelMetric.PM_ScrollBarExtent, None, self.verticalScrollBar()
+        )
+        # The right margin holds the scroll bar. Qt starts a new row as soon as
+        # the cells reach the room it keeps for the bar, hence the last pixel.
+        return self.width() - margin - max(margin, bar + 1)
 
     def _update_cells(self) -> None:
         width = max(COLUMN_GAP + 1, self._available_width() // self.visible_columns)
@@ -457,6 +480,13 @@ class WallpaperGrid(QListView):
 
     # Events
 
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+
+        # The style sheet sets the font, and so the height of the names.
+        if event.type() == QEvent.Type.FontChange and hasattr(self, "_updating"):
+            self._update_cells()
+
     def resizeEvent(self, event) -> None:
         self._update_cells()
         super().resizeEvent(event)
@@ -469,10 +499,17 @@ class WallpaperGrid(QListView):
         if event.button() != Qt.MouseButton.LeftButton:
             return
 
-        super().mousePressEvent(event)
+        self._updating = True  # reported below, as a click
+
+        try:
+            super().mousePressEvent(event)
+        finally:
+            self._updating = False
+
         wallpaper = self._wallpaper_at(event.position().toPoint())
 
         if wallpaper is not None:
+            self._selected_id = wallpaper.id
             self.wallpaper_clicked.emit(wallpaper)
 
     def mouseMoveEvent(self, event) -> None:
