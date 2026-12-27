@@ -6,6 +6,11 @@ generate a colour theme from the wallpaper with Matugen.
 
 ![The gallery, with the details of the selected wallpaper](docs/screenshot.png)
 
+With Matugen, the app takes the colours of the wallpaper you apply. The same
+library after applying another one:
+
+![The same window in red, after applying a red wallpaper](docs/screenshot-red.png)
+
 ## Features
 
 - A gallery of your wallpapers with search, favorites, collections and an
