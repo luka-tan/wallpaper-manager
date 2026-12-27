@@ -214,6 +214,23 @@ def can_apply(wallpaper: Wallpaper) -> bool:
     return wallpaper.type in ("image", "animated", "video")
 
 
+def format_name(path: Path) -> str:
+    return path.suffix.upper().replace(".", "")
+
+
+def type_badge_text(wallpaper: Wallpaper) -> str:
+    """The type shown on a wallpaper: "GIF" or "WEBP" for animations, "" for
+    images."""
+
+    if wallpaper.type == "video":
+        return "VIDEO"
+
+    if wallpaper.type == "animated":
+        return format_name(wallpaper.path)
+
+    return ""
+
+
 def get_wallpapers(
     db: LibraryDatabase,
     collection_id: int | None = None,
@@ -527,6 +544,13 @@ def thumbnail_path_for(path: Path) -> Path:
     return THUMBNAIL_DIR / f"{identifier}.jpg"
 
 
+def gallery_thumbnail_path_for(path: Path) -> Path:
+    """Where the gallery's larger thumbnail is cached (see thumbnails.py)."""
+
+    small = thumbnail_path_for(path)
+    return small.parent / "gallery" / small.name
+
+
 def failure_marker_path(path: Path) -> Path:
     """Where a definitive thumbnail failure is recorded (see media.py)."""
 
@@ -548,7 +572,7 @@ def cached_thumbnail(path: Path) -> Path | None:
 
 
 def remove_thumbnail(path: Path) -> None:
-    """Delete a cached thumbnail and failure marker, if any.
+    """Delete the cached thumbnails and failure marker, if any.
 
     Failures are logged, not raised. Needed after deleting a wallpaper:
     shutil.copy2() keeps the original modification time, so a later file at
@@ -556,7 +580,11 @@ def remove_thumbnail(path: Path) -> None:
     then be shown.
     """
 
-    for cached in (thumbnail_path_for(path), failure_marker_path(path)):
+    for cached in (
+        thumbnail_path_for(path),
+        gallery_thumbnail_path_for(path),
+        failure_marker_path(path),
+    ):
         try:
             cached.unlink(missing_ok=True)
         except OSError as error:

@@ -48,6 +48,8 @@ from .wallpaper import (
     apply_wallpaper,
     cached_thumbnail,
     can_apply,
+    format_name,
+    type_badge_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,22 +92,6 @@ def wait_cursor():
         yield
     finally:
         QApplication.restoreOverrideCursor()
-
-
-def format_name(path) -> str:
-    return path.suffix.upper().replace(".", "")
-
-
-def type_badge_text(wallpaper: Wallpaper) -> str:
-    """The card's type badge: "GIF" or "WEBP" for animations, "" for images."""
-
-    if wallpaper.type == "video":
-        return "VIDEO"
-
-    if wallpaper.type == "animated":
-        return format_name(wallpaper.path)
-
-    return ""
 
 
 def format_duration(milliseconds: int) -> str:

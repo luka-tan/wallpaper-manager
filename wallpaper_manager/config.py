@@ -49,6 +49,9 @@ RESTORE_LOG_PATH = Path.home() / ".cache" / "wallpaper-manager" / "restore.log"
 
 THUMBNAIL_SIZE = (320, 200)
 
+# The gallery's thumbnails, in pixels: sharp with two columns on a scaled screen.
+GALLERY_THUMBNAIL_SIZE = (960, 600)
+
 # The one monitor wallpapers are applied on, or None for every monitor.
 MONITOR = user_config.monitor(_user_config)
 

@@ -30,6 +30,7 @@ import json
 import logging
 import os
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -126,6 +127,32 @@ def fit_thumbnail(image: QImage) -> QImage:
     )
 
 
+def save_thumbnail(image: QImage, video: Path) -> Path:
+    """Cache a video's thumbnail; raises OSError if it cannot be written."""
+
+    thumbnail = thumbnail_path_for(video)
+    write_jpeg(fit_thumbnail(image), thumbnail)
+    return thumbnail
+
+
+def write_jpeg(image: QImage, target: Path) -> None:
+    """Write under another name first: a crash never leaves a half-written
+    thumbnail that looks up to date."""
+
+    temporary = target.with_suffix(".tmp.jpg")
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        if not image.save(str(temporary), "JPEG", 85):
+            raise OSError("Qt could not write the JPEG file")
+
+        os.replace(temporary, target)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 # --------------------------------------------------
 # Failure markers
 # --------------------------------------------------
@@ -208,9 +235,11 @@ class VideoThumbnailer(QObject):
         self,
         parent: QObject | None = None,
         timeout_ms: int | None = None,
+        save: Callable[[QImage, Path], Path] = save_thumbnail,
     ):
         super().__init__(parent)
 
+        self._save = save
         self._queue: deque[Path] = deque()
         self._current: Path | None = None
         self._waiting_for_frame = False
@@ -321,20 +350,10 @@ class VideoThumbnailer(QObject):
             return
 
         video = self._current
-        thumbnail = thumbnail_path_for(video)
-        temporary = thumbnail.with_suffix(".tmp.jpg")
 
         try:
-            thumbnail.parent.mkdir(parents=True, exist_ok=True)
-
-            if not fit_thumbnail(image).save(str(temporary), "JPEG", 85):
-                raise OSError("Qt could not write the JPEG file")
-
-            # Written under another name first: a crash never leaves a
-            # half-written thumbnail that looks up to date.
-            os.replace(temporary, thumbnail)
+            thumbnail = self._save(image, video)
         except OSError as error:
-            temporary.unlink(missing_ok=True)
             self._finish_failed(MESSAGE_SAVE_FAILED.format(error), definitive=False)
             return
 

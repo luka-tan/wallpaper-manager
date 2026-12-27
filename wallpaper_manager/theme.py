@@ -490,6 +490,12 @@ QPushButton#DangerButton:hover {
     border: 1px solid $danger_border;
 }
 
+QListView#Gallery {
+    background: $background;
+    border: none;
+    outline: 0;
+}
+
 QScrollArea {
     border: none;
     background: transparent;
