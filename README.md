@@ -144,3 +144,7 @@ Run the app from the source tree with `.venv/bin/python -m wallpaper_manager`.
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+The bundled [Inter](https://github.com/rsms/inter) font (version 4.1) is under the
+SIL Open Font License 1.1. See
+[LICENSE-Inter.txt](wallpaper_manager/fonts/LICENSE-Inter.txt).

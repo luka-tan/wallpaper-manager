@@ -7,7 +7,9 @@ name = "wallpaper-manager"
 dynamic = ["version"]
 description = "A wallpaper manager for Hyprland: still images, animations and videos, with Matugen colour themes."
 readme = "README.md"
-license = "GPL-3.0-or-later"
+# The app is GPL-3.0-or-later; the bundled Inter font is OFL-1.1.
+license = "GPL-3.0-or-later AND OFL-1.1"
+license-files = ["LICENSE", "wallpaper_manager/fonts/LICENSE-Inter.txt"]
 requires-python = ">=3.12"
 dependencies = [
     "PySide6>=6.12",
@@ -34,7 +36,11 @@ Issues = "https://github.com/luka-tan/wallpaper-manager/issues"
 wallpaper-manager = "wallpaper_manager.main:main"
 
 [tool.setuptools]
-packages = ["wallpaper_manager"]
+packages = ["wallpaper_manager", "wallpaper_manager.fonts", "wallpaper_manager.icons"]
+
+[tool.setuptools.package-data]
+"wallpaper_manager.fonts" = ["*.ttf", "*.txt"]
+"wallpaper_manager.icons" = ["*.svg"]
 
 [tool.setuptools.dynamic]
 version = { attr = "wallpaper_manager.__version__" }

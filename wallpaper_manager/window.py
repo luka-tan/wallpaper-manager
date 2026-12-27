@@ -2,8 +2,8 @@ import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QStyleOptionButton,
 )
 
-from . import __version__, dialogs, settings
+from . import __version__, dialogs, settings, theme
 from .config import WALLPAPER_DIR
 from .importer import import_files
 from .database import Collection, LibraryDatabase, NotFoundError, Wallpaper
@@ -67,8 +67,8 @@ MINIMUM_WINDOW_SIZE = (520, 300)
 
 # The gallery's header. A narrow window also shows "Details" and "Apply"
 # there, so the texts and the gaps are shorter.
-ADD_TEXT = "+  Add wallpaper"
-ADD_TEXT_NARROW = "+  Add"
+ADD_TEXT = "Add wallpaper"
+ADD_TEXT_NARROW = "Add"
 HEADER_SPACING = 18
 HEADER_SPACING_NARROW = 8
 
@@ -100,7 +100,7 @@ def type_badge_text(wallpaper: Wallpaper) -> str:
     """The card's type badge: "GIF" or "WEBP" for animations, "" for images."""
 
     if wallpaper.type == "video":
-        return "▶ VIDEO"
+        return "VIDEO"
 
     if wallpaper.type == "animated":
         return format_name(wallpaper.path)
@@ -196,9 +196,14 @@ class ElidedButton(QPushButton):
         option = QStyleOptionButton()
         self.initStyleOption(option)
 
-        return self.style().subElementRect(
+        width = self.style().subElementRect(
             QStyle.SubElement.SE_PushButtonContents, option, self
         ).width()
+
+        if not self.icon().isNull():
+            width -= self.iconSize().width() + 4  # Qt's gap before the text
+
+        return width
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -248,7 +253,7 @@ class WallpaperCard(QFrame):
 
         # Favorite badge: display only, in the thumbnail's top-right corner.
         # Clicks go through to the card (approved decision P3b).
-        self.favorite_badge = QLabel("★", self.thumbnail)
+        self.favorite_badge = QLabel(self.thumbnail)
         self.favorite_badge.setObjectName("FavoriteBadge")
         self.favorite_badge.setFixedSize(22, 22)
         self.favorite_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -367,6 +372,11 @@ class WallpaperCard(QFrame):
         self.wallpaper = wallpaper
         self.favorite_badge.setVisible(wallpaper.is_favorite)
 
+    def set_badge_color(self, color: str):
+        self.favorite_badge.setPixmap(
+            theme.icon_pixmap("star-filled", color, 12, self.devicePixelRatioF())
+        )
+
     def set_selected(self, selected: bool):
         self.setProperty("selected", selected)
 
@@ -467,6 +477,9 @@ class WallpaperWindow(QWidget):
         super().__init__()
 
         self.db = db
+        self.colors = theme.FALLBACK
+        self.icons: dict[tuple[str, str], QIcon] = {}
+        theme.load_font()
         self.selected_wallpaper: Wallpaper | None = None
         self.cards: list[WallpaperCard] = []
         self.current_collection_id: int | None = None
@@ -522,383 +535,34 @@ class WallpaperWindow(QWidget):
         )
         main_layout.addItem(self.details_filler)
 
-        self.setStyleSheet("""
-            QWidget {
-                background-color: #111719;
-                color: #e0e6e6;
-                font-family: "JetBrainsMono Nerd Font Mono";
-                font-size: 12px;
-            }
+        self.apply_colors(self.colors)
 
-            QFrame#Sidebar,
-            QFrame#Preview {
-                background-color: #192224;
-                border: 1px solid #293638;
-                border-radius: 14px;
-            }
+    def apply_colors(self, colors: theme.Colors):
+        """Show the interface in these colours (at any time)."""
 
-            /* Panels and cards are lighter than the window: what lies on
-               them must not paint the QWidget background above. (Not every
-               QLabel: tooltips and loading thumbnails need their own.) */
-            QLabel#AppTitle,
-            QLabel#SectionLabel,
-            QLabel#Subtitle,
-            QLabel#CardName,
-            QLabel#PreviewName,
-            QLabel#Metadata,
-            QCheckBox#SoundCheck,
-            QStackedWidget {
-                background-color: transparent;
-            }
+        self.colors = colors
+        self.icons.clear()
+        self.setStyleSheet(theme.style_sheet(colors))
 
-            QLabel#AppTitle {
-                font-size: 17px;
-                font-weight: bold;
-                color: #80d4dc;
-            }
+        self.set_button_icon(self.add_button, "plus", colors.accent)
+        self.set_button_icon(self.new_collection_button, "plus", colors.text)
+        self.set_button_icon(self.back_button, "arrow-left", colors.text)
+        self.update_active_buttons()
+        self.update_favorite_button()
 
-            QLabel#SectionLabel {
-                color: #829394;
-                font-size: 10px;
-                font-weight: bold;
-            }
+        for card in self.cards:
+            card.set_badge_color(colors.accent)
 
-            QPushButton#NavigationButton {
-                background: transparent;
-                color: #b6c4c4;
-                text-align: left;
-                padding: 10px;
-                border: none;
-                border-radius: 8px;
-            }
+    def set_button_icon(self, button: QPushButton, name: str, color: str):
+        # Drawing an icon takes milliseconds, and the sidebar asks for all of
+        # its icons again at each navigation.
+        if (name, color) not in self.icons:
+            self.icons[name, color] = theme.button_icon(
+                name, color, theme.disabled_text(self.colors)
+            )
 
-            QPushButton#NavigationButton:hover {
-                background-color: #263436;
-                color: #e0e6e6;
-            }
-
-            QPushButton#NavigationButton[active="true"] {
-                background-color: #263436;
-                color: #80d4dc;
-            }
-
-            QLabel#PageTitle {
-                font-size: 23px;
-                font-weight: bold;
-                color: #e0e6e6;
-            }
-
-            QLabel#Subtitle {
-                color: #829394;
-                font-size: 11px;
-            }
-
-            QLineEdit {
-                background-color: #192224;
-                border: 1px solid #293638;
-                border-radius: 9px;
-                padding: 10px 13px;
-                color: #e0e6e6;
-                selection-background-color: #80d4dc;
-            }
-
-            QLineEdit:focus {
-                border: 1px solid #80d4dc;
-            }
-
-            QFrame#WallpaperCard {
-                background-color: #192224;
-                border: 1px solid #293638;
-                border-radius: 11px;
-            }
-
-            QFrame#WallpaperCard:hover {
-                background-color: #202d2f;
-                border: 1px solid #668f93;
-            }
-
-            QFrame#WallpaperCard[selected="true"] {
-                background-color: #202d2f;
-                border: 2px solid #80d4dc;
-            }
-
-            QLabel#FavoriteBadge {
-                background-color: rgba(17, 23, 25, 210);
-                color: #80d4dc;
-                border-radius: 11px;
-                font-size: 13px;
-            }
-
-            QLabel#TypeBadge {
-                background-color: rgba(17, 23, 25, 210);
-                color: #e0e6e6;
-                border-radius: 6px;
-                padding: 2px 6px;
-                font-size: 10px;
-                font-weight: bold;
-            }
-
-            QPushButton#AddButton {
-                background-color: transparent;
-                color: #80d4dc;
-                border: 1px solid #293638;
-                border-radius: 9px;
-                padding: 9px 14px;
-            }
-
-            QPushButton#AddButton:hover {
-                border: 1px solid #80d4dc;
-                color: #e0e6e6;
-            }
-
-            QPushButton#FavoriteButton {
-                background-color: transparent;
-                color: #b6c4c4;
-                border: 1px solid #293638;
-                border-radius: 9px;
-                padding: 10px;
-            }
-
-            QPushButton#FavoriteButton:hover {
-                border: 1px solid #668f93;
-                color: #e0e6e6;
-            }
-
-            QPushButton#FavoriteButton[favorite="true"] {
-                color: #80d4dc;
-                border: 1px solid #80d4dc;
-            }
-
-            QPushButton#FavoriteButton:disabled {
-                color: #5c6b6c;
-                border: 1px solid #222d2f;
-            }
-
-            QLabel#CardName {
-                color: #c4d0d0;
-                font-size: 11px;
-            }
-
-            QLabel#PreviewImage {
-                background-color: #111719;
-                border: 1px solid #293638;
-                border-radius: 10px;
-            }
-
-            QLabel#PreviewName {
-                font-size: 15px;
-                font-weight: bold;
-                color: #e0e6e6;
-            }
-
-            QLabel#Metadata {
-                color: #829394;
-                font-size: 11px;
-            }
-
-            QPushButton#ApplyButton,
-            QPushButton#QuickApplyButton {
-                background-color: #80d4dc;
-                color: #111719;
-                border: none;
-                border-radius: 9px;
-                padding: 12px;
-                font-weight: bold;
-            }
-
-            /* As tall as the other header buttons (9px + their border). */
-            QPushButton#QuickApplyButton {
-                padding: 10px 14px;
-            }
-
-            QPushButton#ApplyButton:hover,
-            QPushButton#QuickApplyButton:hover {
-                background-color: #a1e5eb;
-            }
-
-            QPushButton#ApplyButton:disabled,
-            QPushButton#QuickApplyButton:disabled {
-                background-color: #354346;
-                color: #899393;
-            }
-
-            QCheckBox#SoundCheck {
-                color: #b6c4c4;
-                spacing: 8px;
-            }
-
-            QCheckBox#SoundCheck:hover {
-                color: #e0e6e6;
-            }
-
-            QCheckBox#SoundCheck::indicator {
-                width: 14px;
-                height: 14px;
-                border: 1px solid #5c6b6c;
-                border-radius: 4px;
-                background-color: #192224;
-            }
-
-            QCheckBox#SoundCheck::indicator:checked {
-                border-color: #80d4dc;
-                background-color: #80d4dc;
-            }
-
-            QMenu {
-                background-color: #192224;
-                border: 1px solid #293638;
-                padding: 6px;
-            }
-
-            QMenu::item {
-                background: transparent;
-                color: #c4d0d0;
-                padding: 7px 18px;
-                border-radius: 6px;
-            }
-
-            QMenu::item:selected {
-                background-color: #263436;
-                color: #e0e6e6;
-            }
-
-            QMenu::item:disabled {
-                color: #5c6b6c;
-            }
-
-            QMenu::separator {
-                height: 1px;
-                background: #293638;
-                margin: 5px 8px;
-            }
-
-            QDialog QPushButton {
-                background-color: #263436;
-                color: #e0e6e6;
-                border: 1px solid #293638;
-                border-radius: 8px;
-                padding: 8px 16px;
-                min-width: 70px;
-            }
-
-            QDialog QPushButton:hover {
-                background-color: #2f4144;
-                border: 1px solid #668f93;
-            }
-
-            QDialog QPushButton:default {
-                border: 1px solid #80d4dc;
-            }
-
-            QListWidget#CollectionPicker {
-                background-color: #111719;
-                border: 1px solid #293638;
-                border-radius: 8px;
-                padding: 4px;
-            }
-
-            QListWidget#CollectionPicker {
-                outline: 0;
-            }
-
-            QListWidget#CollectionPicker::item {
-                padding: 6px;
-                border-radius: 6px;
-                background: transparent;
-            }
-
-            QListWidget#CollectionPicker::indicator {
-                width: 14px;
-                height: 14px;
-                border: 1px solid #668f93;
-                border-radius: 4px;
-                background-color: #192224;
-            }
-
-            QListWidget#CollectionPicker::indicator:checked {
-                border: 1px solid #80d4dc;
-                background-color: #80d4dc;
-            }
-
-            QListWidget#CollectionPicker::item:hover {
-                background-color: #202d2f;
-            }
-
-            QListWidget#CollectionPicker::item:selected {
-                background-color: #263436;
-                color: #e0e6e6;
-            }
-
-            QPushButton#DangerButton {
-                background-color: #4a2a2c;
-                color: #f2b8b5;
-                border: 1px solid #6b3a3d;
-            }
-
-            QPushButton#DangerButton:hover {
-                background-color: #5c3134;
-                border: 1px solid #a65a5e;
-            }
-
-            QScrollArea {
-                border: none;
-                background: transparent;
-            }
-
-            QScrollBar:vertical {
-                background: transparent;
-                width: 7px;
-                margin: 2px;
-            }
-
-            QScrollBar::handle:vertical {
-                background: #405456;
-                border-radius: 3px;
-                min-height: 30px;
-            }
-
-            QScrollBar::handle:vertical:hover {
-                background: #668f93;
-            }
-
-            QScrollBar::add-line:vertical,
-            QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-
-            /* The gallery never scrolls horizontally; any other horizontal
-               scroll bar matches the vertical ones. */
-            QScrollBar:horizontal {
-                background: transparent;
-                height: 7px;
-                margin: 2px;
-            }
-
-            QScrollBar::handle:horizontal {
-                background: #405456;
-                border-radius: 3px;
-                min-width: 30px;
-            }
-
-            QScrollBar::handle:horizontal:hover {
-                background: #668f93;
-            }
-
-            QScrollBar::add-line:horizontal,
-            QScrollBar::sub-line:horizontal {
-                width: 0px;
-            }
-
-            /* Side panels scroll vertically when the window is too short;
-               their frame keeps its background and border. */
-            QScrollArea#PanelScroll,
-            QWidget#PanelViewport,
-            QWidget#PanelContent,
-            QScrollArea#PanelScroll QWidget#qt_scrollarea_vcontainer {
-                background: transparent;
-                border: none;
-            }
-        """)
+        button.setIconSize(QSize(theme.ICON_SIZE + theme.ICON_GAP, theme.ICON_SIZE))
+        button.setIcon(self.icons[name, color])
 
     # --------------------------------------------------
     # Sidebar
@@ -916,13 +580,13 @@ class WallpaperWindow(QWidget):
         library_label = QLabel("LIBRARY")
         library_label.setObjectName("SectionLabel")
 
-        self.all_button = QPushButton("◉  All wallpapers")
+        self.all_button = QPushButton("All wallpapers")
         self.all_button.setObjectName("NavigationButton")
         self.all_button.clicked.connect(
             lambda: self.select_collection(None)
         )
 
-        self.favorites_button = QPushButton("★  Favorites")
+        self.favorites_button = QPushButton("Favorites")
         self.favorites_button.setObjectName("NavigationButton")
         self.favorites_button.clicked.connect(self.select_favorites)
 
@@ -932,7 +596,7 @@ class WallpaperWindow(QWidget):
         self.collection_layout = QVBoxLayout()
         self.collection_layout.setSpacing(4)
 
-        self.new_collection_button = QPushButton("+  New collection")
+        self.new_collection_button = QPushButton("New collection")
         self.new_collection_button.setObjectName("NavigationButton")
         self.new_collection_button.clicked.connect(
             self.create_new_collection
@@ -969,7 +633,7 @@ class WallpaperWindow(QWidget):
         self.collection_buttons.clear()
 
         for collection in self.db.list_collections():
-            button = ElidedButton(f"◈  {collection.name}")
+            button = ElidedButton(collection.name)
             button.setObjectName("NavigationButton")
             button.setToolTip(collection.name)
             self.collection_layout.addWidget(button)
@@ -996,15 +660,18 @@ class WallpaperWindow(QWidget):
 
         in_library = self.current_collection_id is None
         states = [
-            (self.all_button, in_library and not self.favorites_only),
-            (self.favorites_button, in_library and self.favorites_only),
+            (self.all_button, "grid", in_library and not self.favorites_only),
+            (self.favorites_button, "star", in_library and self.favorites_only),
             *(
-                (button, collection_id == self.current_collection_id)
+                (button, "folder", collection_id == self.current_collection_id)
                 for collection_id, button in self.collection_buttons.items()
             ),
         ]
 
-        for button, active in states:
+        for button, icon, active in states:
+            self.set_button_icon(
+                button, icon, self.colors.accent if active else self.colors.text
+            )
             button.setProperty("active", active)
             button.style().unpolish(button)
             button.style().polish(button)
@@ -1279,7 +946,7 @@ class WallpaperWindow(QWidget):
         layout.setSpacing(12)
 
         # Only while the preview replaces the gallery (narrow window).
-        self.back_button = QPushButton("←  Back to gallery")
+        self.back_button = QPushButton("Back to gallery")
         self.back_button.setObjectName("NavigationButton")
         self.back_button.setVisible(False)
         self.back_button.clicked.connect(self.show_gallery)
@@ -1312,7 +979,7 @@ class WallpaperWindow(QWidget):
         ):
             label.setObjectName("Metadata")
 
-        self.favorite_button = QPushButton("☆  Add to favorites")
+        self.favorite_button = QPushButton("Add to favorites")
         self.favorite_button.setObjectName("FavoriteButton")
         self.favorite_button.setEnabled(False)
         self.favorite_button.clicked.connect(self.toggle_selected_favorite)
@@ -1383,6 +1050,7 @@ class WallpaperWindow(QWidget):
             card.clicked.connect(self.select_wallpaper)
             card.double_clicked.connect(self.apply_from_card)
             card.menu_requested.connect(self.show_card_menu)
+            card.set_badge_color(self.colors.accent)
 
             self.cards.append(card)
 
@@ -1723,10 +1391,15 @@ class WallpaperWindow(QWidget):
 
         self.favorite_button.setEnabled(wallpaper is not None)
         self.favorite_button.setText(
-            "★  Favorite" if favorite else "☆  Add to favorites"
+            "Favorite" if favorite else "Add to favorites"
         )
         self.favorite_button.setToolTip(
             "Remove from favorites" if favorite else ""
+        )
+        self.set_button_icon(
+            self.favorite_button,
+            "star-filled" if favorite else "star",
+            self.colors.accent if favorite else self.colors.text,
         )
         self.favorite_button.setProperty("favorite", favorite)
         self.favorite_button.style().unpolish(self.favorite_button)

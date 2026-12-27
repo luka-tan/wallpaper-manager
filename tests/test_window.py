@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from wallpaper_manager import __version__, dialogs
+from wallpaper_manager import __version__, dialogs, theme
 from wallpaper_manager.database import Collection, LibraryDatabase, Wallpaper
 from wallpaper_manager.window import PanelScrollArea, WallpaperCard, WallpaperWindow
 
@@ -173,7 +173,7 @@ def test_selecting_collection_filters_gallery(window: WallpaperWindow, populated
 def test_sidebar_lists_database_collections(window: WallpaperWindow) -> None:
     labels = [button.text() for button in window.collection_buttons.values()]
 
-    assert labels == ["◈  Nature", "◈  Space"]
+    assert labels == ["Nature", "Space"]
 
 
 def test_sidebar_button_selects_collection(window: WallpaperWindow, populated) -> None:
@@ -365,10 +365,10 @@ def test_long_collection_name_is_elided_with_tooltip(
 
     button = window.collection_buttons[collection.id]
     shown = button.displayed_text()
-    assert button.text() == f"◈  {name}"
+    assert button.text() == name
     assert shown.endswith("…")
     assert button.fontMetrics().horizontalAdvance(shown) <= button.available_text_width()
-    assert button.available_text_width() == 123  # 175 px sidebar minus chrome
+    assert button.available_text_width() == 99  # 175 px sidebar minus chrome and icon
     assert button.toolTip() == name
 
     window.select_collection(collection.id)
@@ -418,7 +418,9 @@ def test_delete_confirmation_uses_danger_style(window: WallpaperWindow, qapp) ->
     box.show()
     qapp.processEvents()
 
-    assert delete_button.palette().button().color() == QColor("#4a2a2c")
+    assert delete_button.palette().button().color() == QColor(
+        theme.mix(theme.FALLBACK.surface, theme.DANGER, 0.2)
+    )
     box.close()
 
 
@@ -532,7 +534,7 @@ def test_rename_collection(window: WallpaperWindow, populated, prompts) -> None:
 
     assert prompts.asked == [("Rename collection", "Space")]
     assert db.get_collection(space.id).name == "Cosmos"
-    assert window.collection_buttons[space.id].text() == "◈  Cosmos"
+    assert window.collection_buttons[space.id].text() == "Cosmos"
     assert window.page_title.text() == "Cosmos"
     assert window.count_label.text() == "Renamed to “Cosmos”"
     assert is_active(window.collection_buttons[space.id])
@@ -1279,7 +1281,7 @@ def test_favorites_entry_fits_and_is_in_library_section(window: WallpaperWindow,
         QStyle.SubElement.SE_PushButtonContents, option, button
     ).width()
 
-    assert button.text() == "★  Favorites"
+    assert button.text() == "Favorites"
     assert button.fontMetrics().horizontalAdvance(button.text()) <= available
     window.close()
 
@@ -1345,7 +1347,7 @@ def test_add_to_favorites_from_menu(window: WallpaperWindow, populated) -> None:
     assert db.get_wallpaper(a_card.wallpaper.id).is_favorite
     assert badge_shown(a_card)
     assert a_card.wallpaper.is_favorite  # the card's record was refreshed
-    assert window.favorite_button.text() == "★  Favorite"
+    assert window.favorite_button.text() == "Favorite"
     assert window.count_label.text() == "Added to favorites"
     assert len(window.cards) == 4
 
@@ -1377,17 +1379,17 @@ def test_preview_button_toggles_favorite(window: WallpaperWindow, populated) -> 
 
     window.select_wallpaper(a_card.wallpaper)
     assert window.favorite_button.isEnabled()
-    assert window.favorite_button.text() == "☆  Add to favorites"
+    assert window.favorite_button.text() == "Add to favorites"
 
     window.favorite_button.click()
     assert db.get_wallpaper(a_card.wallpaper.id).is_favorite
-    assert window.favorite_button.text() == "★  Favorite"
+    assert window.favorite_button.text() == "Favorite"
     assert window.favorite_button.property("favorite") is True
     assert badge_shown(a_card)
 
     window.favorite_button.click()
     assert not db.get_wallpaper(a_card.wallpaper.id).is_favorite
-    assert window.favorite_button.text() == "☆  Add to favorites"
+    assert window.favorite_button.text() == "Add to favorites"
     assert not badge_shown(a_card)
     assert window.count_label.text() == "Removed from favorites"
 
@@ -1889,7 +1891,7 @@ def test_type_badges(video_library: LibraryDatabase, open_window) -> None:
 
     assert badge("still.png")[0] is False
     assert badge("loop.gif") == (True, "GIF")
-    assert badge("h264.mp4") == (True, "▶ VIDEO")
+    assert badge("h264.mp4") == (True, "VIDEO")
 
 
 def test_one_video_player_for_the_whole_gallery(
@@ -2352,7 +2354,7 @@ def adding(window: WallpaperWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_add_button_is_in_the_header(window: WallpaperWindow) -> None:
-    assert window.add_button.text() == "+  Add wallpaper"
+    assert window.add_button.text() == "Add wallpaper"
     assert window.add_button.isEnabled()
 
 
@@ -2397,7 +2399,7 @@ def test_adding_a_gif_and_a_video(adding, prompts, make_image, wait_until) -> No
 
     gif, clip = card_named(window, "loop.gif"), card_named(window, "clip.webm")
     assert gif.type_badge.text() == "GIF"
-    assert clip.type_badge.text() == "▶ VIDEO"
+    assert clip.type_badge.text() == "VIDEO"
     assert wait_until(lambda: not clip.thumbnail.pixmap().isNull())
     window.select_wallpaper(clip.wallpaper)
     assert window.apply_button.isEnabled()
@@ -2757,7 +2759,7 @@ def test_large_window_layout(
     assert not window.details_button.isVisible()
     assert not window.quick_apply_button.isVisible()
     assert not window.back_button.isVisible()
-    assert window.add_button.text() == "+  Add wallpaper"
+    assert window.add_button.text() == "Add wallpaper"
     assert_apply_is_pinned(window)
     first = stacked_widgets(panel_scroll(window.preview_panel))[0]
     assert first.text() == "PREVIEW" and first.y() == 20
@@ -2778,7 +2780,8 @@ def test_texts_show_the_background_of_their_panel(
     window.sound_check.show()  # normally only for videos
     settle()
 
-    panel, selected_card = "#192224", "#202d2f"
+    panel = theme.FALLBACK.surface
+    selected_card = theme.selected_card(theme.FALLBACK)
     expected = [
         (widget, panel)
         for side in (window.sidebar, window.preview_panel)
@@ -2810,7 +2813,7 @@ def test_panel_scroll_bars_have_no_dark_strip(
         assert bar.isVisible()
         # The bar's outer edge, half-way down: beside the handle.
         edge = bar.mapTo(window, QPoint(bar.width() - 1, bar.height() // 2))
-        assert picture.pixelColor(edge).name() == "#192224"
+        assert picture.pixelColor(edge).name() == theme.FALLBACK.surface
 
 
 def test_sidebar_shows_the_version(db: LibraryDatabase, open_window) -> None:
@@ -3009,7 +3012,7 @@ def test_narrow_window_shows_sidebar_and_gallery(
 
     # Header buttons keep their text and do not overlap.
     buttons = (window.add_button, window.details_button, window.quick_apply_button)
-    assert window.add_button.text() == "+  Add"
+    assert window.add_button.text() == "Add"
     for left, right in zip(buttons, buttons[1:]):
         assert left.geometry().right() < right.geometry().left()
     for button in buttons:
